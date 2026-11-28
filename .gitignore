@@ -1,0 +1,13 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Python virtual environment & caches
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Logs
+*.log

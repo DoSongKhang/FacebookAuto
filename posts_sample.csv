@@ -1,0 +1,4 @@
+﻿id,scheduled_time,message,images,status,post_id,error
+test_01,+15m,🚀 [Test 1/3] Kiểm tra lên lịch bài chữ tự động từ file CSV qua Meta Graph API!,,scheduled,1431210013415131_122096240217569488,
+test_02,+20m,🖼️ [Test 2/3] Kiểm tra đăng bài tự động kèm ảnh local (upload 2 bước qua /photos -> /feed).,assets/sample_post.png,scheduled,1431210013415131_122096240289569488,
+test_03,+25m,🌐 [Test 3/3] Kiểm tra đăng bài tự động kèm ảnh từ URL công khai!,https://placehold.co/800x600.png,scheduled,1431210013415131_122096240403569488,
