@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import mimetypes
 import os
+import struct
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import urlparse
 
 import requests
@@ -20,6 +22,11 @@ DEFAULT_PAGE_ID = "1431210013415131"
 
 MIN_SCHEDULE_SECONDS = 600  # 10 minutes
 MAX_SCHEDULE_SECONDS = 75 * 86400  # 75 days
+MAX_VIDEO_SCHEDULE_SECONDS = 29 * 86400  # 29 days for video / reel
+MIN_REEL_DURATION_SECONDS = 3.0
+MAX_REEL_DURATION_SECONDS = 90.0
+MAX_RECOMMENDED_VIDEO_BYTES = 1024 * 1024 * 1024  # 1 GB
+
 SUPPORTED_IMAGE_EXTENSIONS = {
     ".jpg",
     ".jpeg",
@@ -30,6 +37,9 @@ SUPPORTED_IMAGE_EXTENSIONS = {
     ".tiff",
     ".tif",
 }
+SUPPORTED_VIDEO_EXTENSIONS = {".mp4", ".mov"}
+SUPPORTED_REEL_EXTENSIONS = {".mp4"}
+VALID_POST_TYPES = ("text", "photo", "video", "reel")
 
 
 class MetaAPIError(Exception):
@@ -103,7 +113,7 @@ def load_env(env_path: Path = DEFAULT_ENV_PATH) -> dict[str, str]:
             env[key] = _strip_matching_quotes(val.strip())
 
     for key, val in os.environ.items():
-        if key.startswith("META_") and val:
+        if (key.startswith("META_") or key.startswith("GOOGLE_")) and val:
             env[key] = val
 
     return env
@@ -396,3 +406,253 @@ def schedule_page_post(
     if not post_id:
         raise MetaAPIError("Meta /feed response did not return a post id.", raw=data)
     return str(post_id)
+
+
+def _iter_mp4_boxes(handle: BinaryIO, start: int, end: int):
+    """Yield (box_type, payload_start, box_end) for ISO BMFF boxes within [start, end)."""
+    pos = start
+    while pos + 8 <= end:
+        handle.seek(pos)
+        header = handle.read(8)
+        if len(header) < 8:
+            break
+        size32, box_type_bytes = struct.unpack(">I4s", header)
+        header_size = 8
+        box_size = size32
+        if size32 == 1:
+            ext = handle.read(8)
+            if len(ext) < 8:
+                break
+            box_size = struct.unpack(">Q", ext)[0]
+            header_size = 16
+        elif size32 == 0:
+            box_size = end - pos
+
+        if box_size < header_size:
+            break
+        box_end = min(pos + box_size, end)
+        try:
+            box_type = box_type_bytes.decode("ascii")
+        except UnicodeDecodeError:
+            box_type = ""
+        yield box_type, pos + header_size, box_end
+        if box_end <= pos:
+            break
+        pos = box_end
+
+
+def _parse_mvhd(payload: bytes) -> float | None:
+    if len(payload) < 4:
+        return None
+    version = payload[0]
+    if version == 0 and len(payload) >= 20:
+        timescale, raw_duration = struct.unpack(">II", payload[12:20])
+    elif version == 1 and len(payload) >= 32:
+        timescale, raw_duration = struct.unpack(">IQ", payload[20:32])
+    else:
+        return None
+    if timescale <= 0:
+        return None
+    return round(raw_duration / timescale, 3)
+
+
+def _parse_tkhd_dimensions(payload: bytes) -> tuple[int, int] | None:
+    if len(payload) < 4:
+        return None
+    version = payload[0]
+    if version == 0 and len(payload) >= 84:
+        matrix_offset = 40
+        dim_offset = 76
+    elif version == 1 and len(payload) >= 96:
+        matrix_offset = 52
+        dim_offset = 88
+    else:
+        return None
+
+    matrix = struct.unpack(">9i", payload[matrix_offset : matrix_offset + 36])
+    raw_w, raw_h = struct.unpack(">II", payload[dim_offset : dim_offset + 8])
+    width = raw_w >> 16
+    height = raw_h >> 16
+    if width <= 0 or height <= 0:
+        return None
+
+    # Handle 90 / 270 degree rotation matrix stored by mobile cameras
+    a, b, c, d = matrix[0], matrix[1], matrix[3], matrix[4]
+    if a == 0 and d == 0 and b != 0 and c != 0:
+        width, height = height, width
+    return width, height
+
+
+def inspect_mp4_metadata(video_path: Path) -> dict[str, Any]:
+    """Read duration (seconds) and oriented display width/height from an MP4 file using stdlib."""
+    result: dict[str, Any] = {"duration": None, "width": None, "height": None}
+    path = Path(video_path)
+    if not path.is_file():
+        return result
+
+    try:
+        file_size = path.stat().st_size
+        if file_size < 16:
+            return result
+        with path.open("rb") as handle:
+            for box_type, moov_start, moov_end in _iter_mp4_boxes(handle, 0, file_size):
+                if box_type != "moov":
+                    continue
+                for sub_type, sub_start, sub_end in _iter_mp4_boxes(handle, moov_start, moov_end):
+                    if sub_type == "mvhd" and result["duration"] is None:
+                        handle.seek(sub_start)
+                        result["duration"] = _parse_mvhd(handle.read(min(sub_end - sub_start, 64)))
+                    elif sub_type == "trak" and result["width"] is None:
+                        for t_type, t_start, t_end in _iter_mp4_boxes(handle, sub_start, sub_end):
+                            if t_type == "tkhd":
+                                handle.seek(t_start)
+                                dims = _parse_tkhd_dimensions(handle.read(min(t_end - t_start, 128)))
+                                if dims:
+                                    result["width"], result["height"] = dims
+                                    break
+                break
+    except OSError:
+        return result
+
+    return result
+
+
+def schedule_page_video(
+    page_id: str,
+    page_access_token: str,
+    video_ref: str,
+    scheduled_unix: int,
+    base_dir: Path,
+    title: str = "",
+    description: str = "",
+    thumbnail_ref: str = "",
+    api_version: str = DEFAULT_API_VERSION,
+) -> str:
+    """Schedule a classic feed video via POST graph-video.facebook.com/{api_version}/{page_id}/videos."""
+    version = (api_version or DEFAULT_API_VERSION).strip()
+    url = f"https://graph-video.facebook.com/{version}/{page_id}/videos"
+    ref = video_ref.strip()
+    data: dict[str, str] = {
+        "published": "false",
+        "scheduled_publish_time": str(int(scheduled_unix)),
+        "access_token": page_access_token,
+    }
+    if title:
+        data["title"] = title
+    if description:
+        data["description"] = description
+
+    with contextlib.ExitStack() as stack:
+        files: dict[str, Any] = {}
+        if is_http_url(ref):
+            data["file_url"] = ref
+        else:
+            video_path = resolve_local_image(ref, base_dir)
+            if not video_path.is_file():
+                raise FileNotFoundError(f"Không tìm thấy file video: {video_path}")
+            if video_path.stat().st_size <= 0:
+                raise ValueError(f"File video bị rỗng (0 byte): {video_path}")
+            mime_type, _ = mimetypes.guess_type(video_path.name)
+            mime_type = mime_type or "video/mp4"
+            vh = stack.enter_context(video_path.open("rb"))
+            files["source"] = (video_path.name, vh, mime_type)
+
+        thumb_clean = (thumbnail_ref or "").strip()
+        if thumb_clean and not is_http_url(thumb_clean):
+            thumb_path = resolve_local_image(thumb_clean, base_dir)
+            if not thumb_path.is_file():
+                raise FileNotFoundError(f"Không tìm thấy file ảnh thumbnail: {thumb_path}")
+            if thumb_path.stat().st_size <= 0:
+                raise ValueError(f"File ảnh thumbnail bị rỗng (0 byte): {thumb_path}")
+            thumb_mime, _ = mimetypes.guess_type(thumb_path.name)
+            thumb_mime = thumb_mime or "image/jpeg"
+            th = stack.enter_context(thumb_path.open("rb"))
+            files["thumb"] = (thumb_path.name, th, thumb_mime)
+
+        response = requests.post(url, data=data, files=files or None, timeout=300)
+
+    payload = _parse_meta_response(response)
+    video_id = payload.get("id")
+    if not video_id:
+        raise MetaAPIError("Meta /videos response did not return a video id.", raw=payload)
+    return str(video_id)
+
+
+def schedule_page_reel(
+    page_id: str,
+    page_access_token: str,
+    video_ref: str,
+    scheduled_unix: int,
+    base_dir: Path,
+    title: str = "",
+    description: str = "",
+    api_version: str = DEFAULT_API_VERSION,
+) -> str:
+    """Schedule a Facebook Reel using Meta's 3-step video_reels + rupload.facebook.com workflow."""
+    version = (api_version or DEFAULT_API_VERSION).strip()
+    reels_url = f"{_graph_base(version)}/{page_id}/video_reels"
+    ref = video_ref.strip()
+
+    # Step 1: Initialize upload session
+    start_resp = requests.post(
+        reels_url,
+        data={
+            "upload_phase": "start",
+            "access_token": page_access_token,
+        },
+        timeout=30,
+    )
+    start_data = _parse_meta_response(start_resp)
+    video_id = str(start_data.get("video_id") or "").strip()
+    if not video_id:
+        raise MetaAPIError("Meta /video_reels start response did not return video_id.", raw=start_data)
+    upload_url = str(
+        start_data.get("upload_url") or f"https://rupload.facebook.com/video-upload/{version}/{video_id}"
+    )
+
+    # Step 2: Upload binary or URL via rupload (requires exact OAuth header scheme)
+    if is_http_url(ref):
+        upload_resp = requests.post(
+            upload_url,
+            headers={
+                "Authorization": f"OAuth {page_access_token}",
+                "file_url": ref,
+            },
+            timeout=180,
+        )
+    else:
+        video_path = resolve_local_image(ref, base_dir)
+        if not video_path.is_file():
+            raise FileNotFoundError(f"Không tìm thấy file Reel: {video_path}")
+        file_size = video_path.stat().st_size
+        if file_size <= 0:
+            raise ValueError(f"File Reel bị rỗng (0 byte): {video_path}")
+        with video_path.open("rb") as handle:
+            upload_resp = requests.post(
+                upload_url,
+                headers={
+                    "Authorization": f"OAuth {page_access_token}",
+                    "offset": "0",
+                    "file_size": str(file_size),
+                },
+                data=handle,
+                timeout=300,
+            )
+    _parse_meta_response(upload_resp)
+
+    # Step 3: Finalize and schedule Reel
+    finish_data: dict[str, str] = {
+        "upload_phase": "finish",
+        "video_id": video_id,
+        "video_state": "SCHEDULED",
+        "scheduled_publish_time": str(int(scheduled_unix)),
+        "access_token": page_access_token,
+    }
+    if title:
+        finish_data["title"] = title
+    if description:
+        finish_data["description"] = description
+
+    finish_resp = requests.post(reels_url, data=finish_data, timeout=60)
+    _parse_meta_response(finish_resp)
+    return video_id

@@ -8,6 +8,7 @@ import io
 import json
 import os
 import stat
+import struct
 import sys
 import tempfile
 import unittest
@@ -22,6 +23,7 @@ if str(PROJECT_ROOT) not in sys.path:
 import auth_token  # noqa: E402
 import fb_client  # noqa: E402
 import schedule_posts  # noqa: E402
+import sync_google_hub  # noqa: E402
 
 
 def _make_response(status_code: int, payload: dict) -> mock.MagicMock:
@@ -527,6 +529,485 @@ class TestSchedulePosts(unittest.TestCase):
                 _, err_rows = schedule_posts.read_csv_rows(csv_path)
                 self.assertEqual(err_rows[0]["status"], "failed")
                 self.assertIn("190", err_rows[0]["error"])
+
+
+def _mp4_box(box_type: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I4s", 8 + len(payload), box_type) + payload
+
+
+def _build_synthetic_mp4(
+    duration_sec: float,
+    width: int,
+    height: int,
+    rotated_90: bool = False,
+) -> bytes:
+    ftyp = _mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isommp41")
+    mvhd_payload = (
+        struct.pack(">4sIIII", b"\x00\x00\x00\x00", 0, 0, 1000, int(duration_sec * 1000))
+        + b"\x00" * 80
+    )
+    mvhd = _mp4_box(b"mvhd", mvhd_payload)
+
+    if rotated_90:
+        matrix = (0, 0x00010000, 0, -0x00010000, 0, 0, 0, 0, 0x40000000)
+    else:
+        matrix = (0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000)
+
+    tkhd_payload = (
+        b"\x00" * 40
+        + struct.pack(">9i", *matrix)
+        + struct.pack(">II", width << 16, height << 16)
+    )
+    trak = _mp4_box(b"trak", _mp4_box(b"tkhd", tkhd_payload))
+    moov = _mp4_box(b"moov", mvhd + trak)
+    return ftyp + moov
+
+
+class TestMP4MetadataAndVideoReels(unittest.TestCase):
+    def test_inspect_mp4_metadata_vertical_rotated_and_invalid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            vertical_mp4 = base / "vertical.mp4"
+            vertical_mp4.write_bytes(_build_synthetic_mp4(30.5, 1080, 1920))
+            meta_v = fb_client.inspect_mp4_metadata(vertical_mp4)
+            self.assertAlmostEqual(meta_v["duration"], 30.5, places=2)
+            self.assertEqual((meta_v["width"], meta_v["height"]), (1080, 1920))
+
+            rotated_mp4 = base / "rotated.mp4"
+            rotated_mp4.write_bytes(_build_synthetic_mp4(15.0, 1920, 1080, rotated_90=True))
+            meta_r = fb_client.inspect_mp4_metadata(rotated_mp4)
+            self.assertAlmostEqual(meta_r["duration"], 15.0, places=2)
+            self.assertEqual((meta_r["width"], meta_r["height"]), (1080, 1920))
+
+            bad_file = base / "not_mp4.mp4"
+            bad_file.write_bytes(b"not a valid mp4 file")
+            meta_bad = fb_client.inspect_mp4_metadata(bad_file)
+            self.assertIsNone(meta_bad["duration"])
+            self.assertIsNone(meta_bad["width"])
+            self.assertIsNone(meta_bad["height"])
+
+    def test_schedule_page_video_local_with_thumb_and_url(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            vid = base / "clip.mp4"
+            vid.write_bytes(b"FAKE_VIDEO_DATA")
+            thumb = base / "thumb.jpg"
+            thumb.write_bytes(b"FAKE_THUMB_DATA")
+
+            captured: list[dict] = []
+
+            def fake_post(url: str, data=None, files=None, timeout=None):
+                captured.append(
+                    {
+                        "url": url,
+                        "data": dict(data or {}),
+                        "files_keys": sorted((files or {}).keys()),
+                    }
+                )
+                return _make_response(200, {"id": f"vid_{len(captured)}"})
+
+            with mock.patch("fb_client.requests.post", side_effect=fake_post):
+                vid_id_1 = fb_client.schedule_page_video(
+                    page_id="1431210013415131",
+                    page_access_token="TOK_123",
+                    video_ref="clip.mp4",
+                    scheduled_unix=1800000000,
+                    base_dir=base,
+                    title="Tiêu đề video",
+                    description="Mô tả video",
+                    thumbnail_ref="thumb.jpg",
+                )
+                vid_id_2 = fb_client.schedule_page_video(
+                    page_id="1431210013415131",
+                    page_access_token="TOK_123",
+                    video_ref="https://cdn.example.com/clip.mp4",
+                    scheduled_unix=1800000600,
+                    base_dir=base,
+                )
+
+            self.assertEqual(vid_id_1, "vid_1")
+            self.assertEqual(
+                captured[0]["url"],
+                "https://graph-video.facebook.com/v27.0/1431210013415131/videos",
+            )
+            self.assertEqual(captured[0]["data"]["published"], "false")
+            self.assertEqual(captured[0]["data"]["title"], "Tiêu đề video")
+            self.assertEqual(captured[0]["data"]["description"], "Mô tả video")
+            self.assertEqual(captured[0]["files_keys"], ["source", "thumb"])
+
+            self.assertEqual(vid_id_2, "vid_2")
+            self.assertEqual(captured[1]["data"]["file_url"], "https://cdn.example.com/clip.mp4")
+            self.assertEqual(captured[1]["files_keys"], [])
+
+    def test_schedule_page_reel_3step_rupload_oauth_header(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            reel = base / "reel.mp4"
+            reel_bytes = _build_synthetic_mp4(25.0, 1080, 1920)
+            reel.write_bytes(reel_bytes)
+
+            calls: list[dict] = []
+
+            def fake_post(url: str, data=None, headers=None, timeout=None):
+                calls.append(
+                    {
+                        "url": url,
+                        "data_is_dict": isinstance(data, dict),
+                        "data": dict(data) if isinstance(data, dict) else "<stream>",
+                        "headers": dict(headers or {}),
+                    }
+                )
+                if len(calls) == 1:
+                    return _make_response(
+                        200,
+                        {
+                            "video_id": "reel_vid_999",
+                            "upload_url": "https://rupload.facebook.com/video-upload/v27.0/reel_vid_999",
+                        },
+                    )
+                return _make_response(200, {"success": True})
+
+            with mock.patch("fb_client.requests.post", side_effect=fake_post):
+                vid_id = fb_client.schedule_page_reel(
+                    page_id="1431210013415131",
+                    page_access_token="PAGE_TOK_SECRET",
+                    video_ref="reel.mp4",
+                    scheduled_unix=1800001200,
+                    base_dir=base,
+                    title="Reel Hải Sản",
+                    description="Caption #reels",
+                )
+
+            self.assertEqual(vid_id, "reel_vid_999")
+            self.assertEqual(len(calls), 3)
+
+            # Step 1: start
+            self.assertTrue(calls[0]["url"].endswith("/1431210013415131/video_reels"))
+            self.assertEqual(calls[0]["data"]["upload_phase"], "start")
+
+            # Step 2: rupload MUST use Authorization: OAuth <token>
+            self.assertEqual(
+                calls[1]["url"],
+                "https://rupload.facebook.com/video-upload/v27.0/reel_vid_999",
+            )
+            self.assertEqual(calls[1]["headers"]["Authorization"], "OAuth PAGE_TOK_SECRET")
+            self.assertEqual(calls[1]["headers"]["offset"], "0")
+            self.assertEqual(calls[1]["headers"]["file_size"], str(len(reel_bytes)))
+
+            # Step 3: finish with SCHEDULED
+            self.assertTrue(calls[2]["url"].endswith("/1431210013415131/video_reels"))
+            self.assertEqual(calls[2]["data"]["upload_phase"], "finish")
+            self.assertEqual(calls[2]["data"]["video_id"], "reel_vid_999")
+            self.assertEqual(calls[2]["data"]["video_state"], "SCHEDULED")
+            self.assertEqual(calls[2]["data"]["scheduled_publish_time"], "1800001200")
+            self.assertEqual(calls[2]["data"]["description"], "Caption #reels")
+
+
+class TestElevenColumnContractAndApprovalGate(unittest.TestCase):
+    def test_only_ready_gate_and_video_reel_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            good_reel = base / "good_reel.mp4"
+            good_reel.write_bytes(_build_synthetic_mp4(30.0, 1080, 1920))
+            long_reel = base / "long_reel.mp4"
+            long_reel.write_bytes(_build_synthetic_mp4(120.0, 1080, 1920))
+            horiz_reel = base / "horiz_reel.mp4"
+            horiz_reel.write_bytes(_build_synthetic_mp4(20.0, 1920, 1080))
+            good_vid = base / "good_vid.mov"
+            good_vid.write_bytes(b"MOV_DATA")
+
+            now = datetime.datetime(2026, 11, 28, 10, 0, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=7)))
+            rows = [
+                {"id": "d1", "post_type": "text", "scheduled_time": "+20m", "message": "Draft", "status": "draft"},
+                {"id": "r1", "post_type": "text", "scheduled_time": "+20m", "message": "Review", "status": "review"},
+                {"id": "c1", "post_type": "text", "scheduled_time": "+20m", "message": "Cancelled", "status": "cancelled"},
+                {"id": "b1", "post_type": "text", "scheduled_time": "+20m", "message": "Blank", "status": ""},
+                {
+                    "id": "ok_reel",
+                    "post_type": "reel",
+                    "scheduled_time": "+2d",
+                    "title": "Reel OK",
+                    "message": "Caption",
+                    "media_links": "good_reel.mp4",
+                    "status": "ready",
+                },
+                {
+                    "id": "bad_long",
+                    "post_type": "reel",
+                    "scheduled_time": "+2d",
+                    "message": "Too long",
+                    "media_links": "long_reel.mp4",
+                    "status": "ready",
+                },
+                {
+                    "id": "bad_horiz",
+                    "post_type": "reel",
+                    "scheduled_time": "+2d",
+                    "message": "Horizontal",
+                    "media_links": "horiz_reel.mp4",
+                    "status": "ready",
+                },
+                {
+                    "id": "bad_vid_window",
+                    "post_type": "video",
+                    "scheduled_time": "+35d",
+                    "message": "Too far ahead",
+                    "media_links": "good_vid.mov",
+                    "status": "ready",
+                },
+            ]
+
+            planned, skipped = schedule_posts.build_plan(rows, base_dir=base, now=now, only_ready=True)
+            self.assertEqual(skipped, 4)
+            self.assertEqual([p.row_id for p in planned], ["ok_reel", "bad_long", "bad_horiz", "bad_vid_window"])
+            self.assertEqual(planned[0].errors, [])
+            self.assertTrue(any("90" in e for e in planned[1].errors))
+            self.assertTrue(any("9:16" in e for e in planned[2].errors))
+            self.assertTrue(any("29 ngày" in e for e in planned[3].errors))
+
+    def test_live_dispatch_video_and_reel_updates_csv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            env_path = base / ".env"
+            fb_client.save_env(
+                {
+                    "META_PAGE_ID": "1431210013415131",
+                    "META_PAGE_ACCESS_TOKEN": "EAATOK_GOOD_5678",
+                },
+                env_path=env_path,
+            )
+            vid = base / "clip.mp4"
+            vid.write_bytes(_build_synthetic_mp4(45.0, 1280, 720))
+            reel = base / "reel.mp4"
+            reel.write_bytes(_build_synthetic_mp4(20.0, 1080, 1920))
+
+            csv_path = base / "hub.csv"
+            headers = sync_google_hub.CANONICAL_HEADERS
+            rows = [
+                {
+                    "id": "skip_draft",
+                    "post_type": "text",
+                    "scheduled_time": "+20m",
+                    "title": "",
+                    "message": "Ignore me",
+                    "media_links": "",
+                    "thumbnail_link": "",
+                    "target_page": "",
+                    "status": "draft",
+                    "post_id": "",
+                    "error": "",
+                },
+                {
+                    "id": "vid_1",
+                    "post_type": "video",
+                    "scheduled_time": "+25m",
+                    "title": "Video test",
+                    "message": "Video desc",
+                    "media_links": "clip.mp4",
+                    "thumbnail_link": "",
+                    "target_page": "",
+                    "status": "ready",
+                    "post_id": "",
+                    "error": "",
+                },
+                {
+                    "id": "reel_1",
+                    "post_type": "reel",
+                    "scheduled_time": "+30m",
+                    "title": "Reel test",
+                    "message": "Reel desc",
+                    "media_links": "reel.mp4",
+                    "thumbnail_link": "",
+                    "target_page": "999888777",
+                    "status": "ready",
+                    "post_id": "",
+                    "error": "",
+                },
+            ]
+            with csv_path.open("w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=headers)
+                writer.writeheader()
+                writer.writerows(rows)
+
+            with (
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch(
+                    "schedule_posts.verify_page_token",
+                    return_value={"id": "1431210013415131", "name": "Auto Bot Test"},
+                ),
+                mock.patch("schedule_posts.schedule_page_video", return_value="fb_vid_111") as mock_vid,
+                mock.patch("schedule_posts.schedule_page_reel", return_value="fb_reel_222") as mock_reel,
+                mock.patch("schedule_posts.time.sleep"),
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = schedule_posts.main(
+                        [str(csv_path), "--only-ready", "--env-file", str(env_path), "--delay", "0"]
+                    )
+                self.assertEqual(rc, 0)
+                mock_vid.assert_called_once()
+                mock_reel.assert_called_once()
+                self.assertEqual(mock_reel.call_args.kwargs["page_id"], "999888777")
+
+            _, out_rows = schedule_posts.read_csv_rows(csv_path)
+            self.assertEqual(out_rows[0]["status"], "draft")
+            self.assertEqual(out_rows[1]["status"], "scheduled")
+            self.assertEqual(out_rows[1]["post_id"], "fb_vid_111")
+            self.assertEqual(out_rows[2]["status"], "scheduled")
+            self.assertEqual(out_rows[2]["post_id"], "fb_reel_222")
+
+
+class TestSyncGoogleHub(unittest.TestCase):
+    def test_extract_drive_file_id_and_markdown_links(self) -> None:
+        self.assertEqual(
+            sync_google_hub.extract_drive_file_id("https://drive.google.com/file/d/1AbC_dEf-12345/view?usp=sharing"),
+            "1AbC_dEf-12345",
+        )
+        self.assertEqual(
+            sync_google_hub.extract_drive_file_id("https://drive.google.com/open?id=9ZyX_wVu-67890"),
+            "9ZyX_wVu-67890",
+        )
+        self.assertEqual(
+            sync_google_hub.extract_drive_file_id(
+                "[tom_nuong.jpg](https://drive.google.com/uc?export=download&id=FileIdViaMdLink_99)"
+            ),
+            "FileIdViaMdLink_99",
+        )
+        self.assertIsNone(sync_google_hub.extract_drive_file_id("just_a_filename.jpg"))
+
+    def test_parse_sheet_table_and_build_status_batch_ops(self) -> None:
+        rows_2d = [
+            sync_google_hub.CANONICAL_HEADERS,
+            [
+                "20261201_01",
+                "photo",
+                "2026-12-01 10:00",
+                "",
+                "Caption",
+                "[img1.jpg](https://drive.google.com/file/d/FILE_ID_1/view)|[img2.jpg](https://drive.google.com/file/d/FILE_ID_2/view)",
+                "",
+                "",
+                "ready",
+                "",
+                "",
+            ],
+            ["", "", ""],  # blank row should be skipped
+        ]
+        headers, parsed = sync_google_hub.parse_sheet_table(rows_2d)
+        self.assertEqual(headers, sync_google_hub.CANONICAL_HEADERS)
+        self.assertEqual(len(parsed), 1)
+        sheet_row_num, row_dict = parsed[0]
+        self.assertEqual(sheet_row_num, 2)
+        self.assertEqual(
+            row_dict["media_links"],
+            "https://drive.google.com/file/d/FILE_ID_1/view|https://drive.google.com/file/d/FILE_ID_2/view",
+        )
+
+        ops = sync_google_hub.build_status_batch_ops(
+            tab_name="Content_Calendar",
+            headers=headers,
+            sheet_row_num=2,
+            status="scheduled",
+            post_id="143121_999",
+            error="",
+        )
+        self.assertEqual(len(ops), 1)
+        self.assertEqual(ops[0]["op"], "write")
+        self.assertEqual(ops[0]["range"], "Content_Calendar!I2:K2")
+        self.assertEqual(ops[0]["data"], [["scheduled", "143121_999", ""]])
+        self.assertNotIn("values", ops[0])
+
+    def test_end_to_end_live_sync_only_ready_and_cleans_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            env_path = base / ".env"
+            cache_dir = base / ".cache" / "media"
+            fb_client.save_env(
+                {
+                    "META_PAGE_ID": "1431210013415131",
+                    "META_PAGE_ACCESS_TOKEN": "EAATOK_HUB_9999",
+                    "GOOGLE_DRIVE_FOLDER_ID": "HUB_FOLDER_1",
+                    "GOOGLE_SHEET_ID": "SHEET_ID_1",
+                    "GOOGLE_SHEET_TAB": "Content_Calendar",
+                },
+                env_path=env_path,
+            )
+
+            sheet_json = {
+                "Content_Calendar": [
+                    sync_google_hub.CANONICAL_HEADERS,
+                    [
+                        "20261201_01",
+                        "text",
+                        "+20m",
+                        "",
+                        "Still draft",
+                        "",
+                        "",
+                        "",
+                        "draft",
+                        "",
+                        "",
+                    ],
+                    [
+                        "20261201_02",
+                        "reel",
+                        "+25m",
+                        "Reel Hai San",
+                        "Caption reel",
+                        "[reel.mp4](https://drive.google.com/file/d/DRIVE_REEL_1/view)",
+                        "",
+                        "",
+                        "ready",
+                        "",
+                        "",
+                    ],
+                ]
+            }
+
+            batch_payloads: list[list[dict]] = []
+
+            def fake_runner(cmd: list[str]) -> str:
+                if cmd[:3] == ["gsheets", "readonly", "read-all"]:
+                    return json.dumps(sheet_json)
+                if cmd[:3] == ["gdrive", "readonly", "info"]:
+                    return json.dumps({"id": "DRIVE_REEL_1", "name": "hai_san_reel.mp4"})
+                if cmd[:3] == ["gdrive", "readonly", "download"]:
+                    out_idx = cmd.index("--out") + 1
+                    dest = Path(cmd[out_idx])
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(_build_synthetic_mp4(25.0, 1080, 1920))
+                    return "downloaded"
+                if cmd[:3] == ["gsheets", "mutate", "batch"]:
+                    f_idx = cmd.index("-f") + 1
+                    batch_payloads.append(json.loads(Path(cmd[f_idx]).read_text(encoding="utf-8")))
+                    return "ok"
+                raise AssertionError(f"Unexpected CLI call: {cmd}")
+
+            args = sync_google_hub.build_parser().parse_args(
+                ["--env-file", str(env_path), "--delay", "0"]
+            )
+
+            with (
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch("sync_google_hub.CACHE_DIR", cache_dir),
+                mock.patch(
+                    "sync_google_hub.verify_page_token",
+                    return_value={"id": "1431210013415131", "name": "Auto Bot Test"},
+                ),
+                mock.patch("schedule_posts.schedule_page_reel", return_value="reel_post_777") as mock_reel,
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = sync_google_hub.run_sync(args, runner=fake_runner)
+
+            self.assertEqual(rc, 0)
+            mock_reel.assert_called_once()
+            self.assertEqual(len(batch_payloads), 1)
+            self.assertEqual(batch_payloads[0][0]["range"], "Content_Calendar!I3:K3")
+            self.assertEqual(batch_payloads[0][0]["data"], [["scheduled", "reel_post_777", ""]])
+            # Cache cleaned up after successful publish
+            self.assertFalse((cache_dir / "20261201_02").exists())
 
 
 if __name__ == "__main__":

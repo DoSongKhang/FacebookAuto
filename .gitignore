@@ -9,5 +9,6 @@ __pycache__/
 *.py[cod]
 *.pyo
 
-# Logs
+# Logs & temporary media cache
 *.log
+.cache/

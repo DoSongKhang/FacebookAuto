@@ -31,10 +31,11 @@ Tài liệu này tổng hợp toàn bộ ngữ cảnh, kiến trúc kỹ thuật
 ## 3. Các Quy tắc Kỹ thuật Quan trọng Cần Nhớ
 
 1. **Quy tắc thời gian hẹn giờ (`scheduled_publish_time`):**
-   * Thời gian xuất bản phải cách thời điểm gọi API **tối thiểu 10 phút** và **tối đa 75 ngày**.
+   * Thời gian xuất bản phải cách thời điểm gọi API **tối thiểu 10 phút**.
+   * Giới hạn tối đa: **75 ngày** đối với bài `text` / `photo`, và **29 ngày** đối với `video` / `reel`.
    * Thời gian phải được truyền dưới dạng số nguyên **Unix Timestamp (giây)**.
 2. **Quy tắc giới hạn tốc độ (Rate Limit):**
-   * Meta cấp hạn mức gọi API trượt theo chu kỳ 1 giờ (khoảng 200 lệnh/người dùng/giờ).
+   * Meta cấp hạn mức gọi API trượt theo chu kỳ 1 giờ (khoảng 200 lệnh/người dùng/giờ), và tối đa **30 Reels / 24 giờ / Fanpage** qua Reels Publishing API.
    * Giữa các lượt đăng bài liên tiếp nên thêm `time.sleep(1)` (và nghỉ 0.5 giây giữa các ảnh trong cùng một bài) để đảm bảo gửi từ tốn, an toàn.
    * Nếu chạm 100% hạn mức: Hệ thống chỉ tạm từ chối nhận bài mới, không bị khóa nick, sau 30-60 phút hạn mức tự động hồi phục về 0%.
 3. **Vòng đời Token & Đổi sang Long-Lived Page Token (Không hết hạn):**
@@ -44,11 +45,16 @@ Tài liệu này tổng hợp toàn bộ ngữ cảnh, kiến trúc kỹ thuật
      2. Gọi `GET /oauth/access_token` (`grant_type=fb_exchange_token`) với `APP_ID` + `APP_SECRET` để đổi sang **Long-Lived User Token (~60 ngày)**.
      3. Gọi `GET /me/accounts` lấy **Page Access Token** và xác nhận qua `GET /debug_token` (`expires_at == 0` tức là không hết hạn theo thời gian).
    * Token được lưu an toàn vào `.env` (quyền `0600`, không commit lên Git). Lưu ý: token vẫn có thể mất hiệu lực nếu đổi mật khẩu Facebook, gỡ quyền App hoặc mất quyền Admin Fanpage (lúc đó API báo `Error 190`).
-4. **Quy tắc đăng kèm ảnh hẹn giờ (Upload 2 bước):**
-   * **Không** gửi `scheduled_publish_time` trực tiếp vào `/{PAGE_ID}/photos` (dễ gặp lỗi `OAuthException code 1` trên API mới / New Pages Experience).
-   * Thay vào đó dùng quy trình 2 bước ổn định:
-     1. Upload từng ảnh (qua `url` hoặc file `source`) tới `POST /{PAGE_ID}/photos` với `published=false` để lấy `media_fbid`.
-     2. Lên lịch bài viết tại `POST /{PAGE_ID}/feed` với `published=false`, `scheduled_publish_time` và `attached_media[i] = {"media_fbid": "..."}`.
+4. **Quy tắc đăng kèm ảnh, Video và Reels hẹn giờ:**
+   * **Ảnh (`photo`, Upload 2 bước):** Không gửi `scheduled_publish_time` trực tiếp vào `/{PAGE_ID}/photos` (dễ lỗi `OAuthException code 1`). Upload ảnh lên `POST /{PAGE_ID}/photos` với `published=false` để lấy `media_fbid`, rồi lên lịch qua `POST /{PAGE_ID}/feed` với `attached_media[i]`.
+   * **Video thường (`video`):** Upload qua `POST https://graph-video.facebook.com/{VERSION}/{PAGE_ID}/videos` với `published=false`, `scheduled_publish_time`, `title`, `description`, `source` (hoặc `file_url`) và tùy chọn `thumb`.
+   * **Reels dọc (`reel`, Upload 3 bước):** Bắt buộc `.mp4` dọc `9:16`, thời lượng **3–90 giây**:
+     1. `POST /{PAGE_ID}/video_reels` (`upload_phase=start`) → nhận `video_id` & `upload_url`.
+     2. `POST upload_url` (`rupload.facebook.com`) với header bắt buộc `Authorization: OAuth {PAGE_ACCESS_TOKEN}`, `offset: 0`, `file_size`.
+     3. `POST /{PAGE_ID}/video_reels` (`upload_phase=finish`, `video_state=SCHEDULED`, `scheduled_publish_time`, `description`).
+5. **Hợp đồng dữ liệu 11 cột (Creator ↔ Bot Handoff):**
+   * Cột chuẩn: `id, post_type, scheduled_time, title, message, media_links, thumbnail_link, target_page, status, post_id, error`.
+   * Cổng duyệt `--only-ready`: chỉ các dòng có `status = ready` mới được đồng bộ/lên lịch; `draft`, `review`, `scheduled`, `cancelled` được bỏ qua tự động.
 
 ---
 
@@ -56,49 +62,44 @@ Tài liệu này tổng hợp toàn bộ ngữ cảnh, kiến trúc kỹ thuật
 
 Các tệp trong `/home/kane/Documents/TestFacebook`:
 
-* [fb_client.py](file:///home/kane/Documents/TestFacebook/fb_client.py): Thư viện dùng chung (đọc/ghi `.env` quyền `0600`, che token khi log, các hàm gọi Meta OAuth, `/me/accounts`, `/debug_token`, `/photos`, `/feed`).
-* [auth_token.py](file:///home/kane/Documents/TestFacebook/auth_token.py): Script CLI tự động hóa lấy/đổi Long-Lived Page Access Token và kiểm tra sức khỏe token:
-  * Chế độ `--exchange`: Nhập User Token ngắn hạn 1 lần đầu → tự đổi sang Page Token không hết hạn → lưu `.env`.
-  * Chế độ `--oauth`: Mở trình duyệt Facebook Login với callback `http://localhost:8765/callback` để nhận code tự động.
-  * Chế độ `--check`: Kiểm tra trạng thái token (`is_valid`, `expires_at == 0`, `scopes`).
-* [schedule_posts.py](file:///home/kane/Documents/TestFacebook/schedule_posts.py): Script lên lịch hàng loạt từ file CSV (`utf-8-sig`), hỗ trợ:
-  * Thời gian tương đối (`+15m`, `+2h`, `+1d`) hoặc tuyệt đối (`YYYY-MM-DD HH:MM`, ISO 8601).
-  * Bài chữ, ảnh URL, ảnh local hoặc nhiều ảnh phân tách bằng dấu `|`.
-  * Chế độ `--dry-run` kiểm tra toàn bộ dữ liệu trước khi gửi thật.
-  * Ghi checkpoint trực tiếp vào cột `status`, `post_id`, `error` của file CSV sau từng bài để chạy lại không bị trùng bài.
-* [posts_sample.csv](file:///home/kane/Documents/TestFacebook/posts_sample.csv) & [assets/sample_post.png](file:///home/kane/Documents/TestFacebook/assets/sample_post.png): Bộ dữ liệu mẫu (bài text, bài ảnh local, bài ảnh URL) để kiểm thử.
-* [fb_post.py](file:///home/kane/Documents/TestFacebook/fb_post.py): Script thử nghiệm ban đầu (đã bỏ token hardcode, đọc cấu hình từ `.env`).
-* [.env.example](file:///home/kane/Documents/TestFacebook/.env.example) & [.gitignore](file:///home/kane/Documents/TestFacebook/.gitignore): Mẫu cấu hình và quy tắc chặn lộ `.env`.
+* [fb_client.py](file:///home/kane/Documents/TestFacebook/fb_client.py): Thư viện dùng chung (đọc/ghi `.env` quyền `0600`, che token khi log, các hàm Meta OAuth, `/me/accounts`, `/debug_token`, `/photos`, `/feed`, `/videos`, `/video_reels`, và phân tích metadata MP4 thuần Python).
+* [auth_token.py](file:///home/kane/Documents/TestFacebook/auth_token.py): Script CLI tự động hóa lấy/đổi Long-Lived Page Access Token (`--exchange`, `--oauth`, `--check`).
+* [schedule_posts.py](file:///home/kane/Documents/TestFacebook/schedule_posts.py): Script lên lịch hàng loạt từ CSV (`utf-8-sig`), hỗ trợ đủ 11 cột (`text`, `photo`, `video`, `reel`), tương thích ngược với CSV 7 cột cũ, có `--only-ready`, `--dry-run`, và ghi checkpoint `status/post_id/error` sau từng bài.
+* [sync_google_hub.py](file:///home/kane/Documents/TestFacebook/sync_google_hub.py): Cầu nối **Google Drive (`Facebook_Content_Hub`) + Google Sheets (`00_Content_Calendar`)** dùng CLI `gdrive` & `gsheets` (`--setup`, `--dry-run`, đồng bộ live chỉ các dòng `ready` và ghi ngược trạng thái về Sheet).
+* [.agents/skills/facebook-content-scheduler/SKILL.md](file:///home/kane/Documents/TestFacebook/.agents/skills/facebook-content-scheduler/SKILL.md): Antigravity Agent Skill cho luồng Publisher (đồng bộ Google Hub, CSV, kiểm tra token, `--dry-run`, ghi ngược trạng thái).
+* [posts_sample.csv](file:///home/kane/Documents/TestFacebook/posts_sample.csv) & [posts_seafood_20261128.csv](file:///home/kane/Documents/TestFacebook/posts_seafood_20261128.csv): Các file CSV mẫu & chiến dịch đã kiểm thử.
+* [fb_post.py](file:///home/kane/Documents/TestFacebook/fb_post.py): Script thử nghiệm ban đầu (đọc cấu hình từ `.env`).
+* [.env.example](file:///home/kane/Documents/TestFacebook/.env.example) & [.gitignore](file:///home/kane/Documents/TestFacebook/.gitignore): Mẫu cấu hình (bao gồm `GOOGLE_*`) và quy tắc chặn lộ `.env` / `.cache/`.
 
 ### Lệnh thao tác nhanh
 
 ```bash
 # 1. Thiết lập Long-Lived Page Access Token (1 lần duy nhất)
 .venv/bin/python auth_token.py --exchange
-# (Hoặc qua trình duyệt localhost nếu đã thêm http://localhost:8765/callback vào Valid OAuth Redirect URIs)
-.venv/bin/python auth_token.py --oauth
-
-# 2. Kiểm tra sức khỏe token bất kỳ lúc nào
 .venv/bin/python auth_token.py --check
 
-# 3. Kiểm tra thử kế hoạch đăng từ CSV (không gọi API đăng bài, không sửa CSV)
-.venv/bin/python schedule_posts.py posts_sample.csv --dry-run
+# 2. Khởi tạo thư mục Drive & Google Sheet bàn giao cho Creator (1 lần duy nhất)
+.venv/bin/python sync_google_hub.py --setup
 
-# 4. Chạy lên lịch thật hàng loạt
+# 3. Kiểm tra thử dữ liệu từ Google Sheets + Drive (chưa đăng bài)
+.venv/bin/python sync_google_hub.py --dry-run
+
+# 4. Đồng bộ & lên lịch tất cả các dòng status='ready' từ Google Sheets
+.venv/bin/python sync_google_hub.py
+
+# 5. Hoặc lên lịch trực tiếp từ CSV nội bộ
+.venv/bin/python schedule_posts.py posts_sample.csv --dry-run
 .venv/bin/python schedule_posts.py posts_sample.csv
 
-# 5. Chạy bộ kiểm thử tự động (unit tests)
+# 6. Chạy bộ kiểm thử tự động (unit tests)
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
 ---
 
-## 5. Lộ trình Triển khai Tiếp theo (Next Steps)
+## 5. Trạng thái Triển khai Hệ thống Hai Khâu (Creator Codex ↔ Publisher Antigravity)
 
 1. ~~**Thiết lập Long-lived Page Access Token:**~~ Đã hoàn thành qua `auth_token.py`.
-2. ~~**Đọc dữ liệu từ CSV & Đăng kèm hình ảnh:**~~ Đã hoàn thành qua `schedule_posts.py` (hỗ trợ CSV, text, ảnh URL & ảnh local nhiều ảnh).
-3. **Mở rộng nguồn dữ liệu & media:**
-   * Đọc trực tiếp từ Google Sheets hoặc file Excel (`.xlsx`).
-   * Hỗ trợ đăng Video lên lịch qua endpoint `/videos`.
-4. **Đóng gói thành Antigravity Agent Skill:**
-   * Tạo skill `facebook-content-scheduler` trong Antigravity để có thể ra lệnh bằng văn bản tự nhiên: *"Hãy lên lịch 7 bài tuần này từ file plan.csv"*.
+2. ~~**Đọc dữ liệu từ CSV & Đăng kèm hình ảnh:**~~ Đã hoàn thành qua `schedule_posts.py`.
+3. ~~**Kết nối Google Sheets + Google Drive & Hỗ trợ Video / Reels:**~~ Đã hoàn thành qua `sync_google_hub.py` và `fb_client.py` (`Facebook_Content_Hub` ID `1rU45HtyRn4cV1sj-yLpNNgHnCfHzKxpt`, `00_Content_Calendar` ID `1Wnx2hUlbREcTLI3xtk-gCf4iFJnGGzbhhrTWmEpsQb8`).
+4. ~~**Đóng gói Agent Skill cho Publisher (Antigravity):**~~ Đã hoàn thành tại [.agents/skills/facebook-content-scheduler/SKILL.md](file:///home/kane/Documents/TestFacebook/.agents/skills/facebook-content-scheduler/SKILL.md). Bộ `creator_handoff_kit` cho phía Creator (OpenAI Codex) đã được đóng gói và bàn giao riêng.
