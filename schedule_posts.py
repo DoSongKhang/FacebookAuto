@@ -703,9 +703,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "csv_file",
-        nargs="?",
-        default=str(PROJECT_DIR / "posts_sample.csv"),
-        help="Đường dẫn file CSV (mặc định: posts_sample.csv).",
+        help="Đường dẫn file CSV cần lên lịch.",
     )
     parser.add_argument(
         "--dry-run",

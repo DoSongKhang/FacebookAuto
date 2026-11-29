@@ -67,7 +67,6 @@ Các tệp trong `/home/kane/Documents/TestFacebook`:
 * [schedule_posts.py](file:///home/kane/Documents/TestFacebook/schedule_posts.py): Script lên lịch hàng loạt từ CSV (`utf-8-sig`), hỗ trợ đủ 11 cột (`text`, `photo`, `video`, `reel`), tương thích ngược với CSV 7 cột cũ, có `--only-ready`, `--dry-run`, và ghi checkpoint `status/post_id/error` sau từng bài.
 * [sync_google_hub.py](file:///home/kane/Documents/TestFacebook/sync_google_hub.py): Cầu nối **Google Drive (`Facebook_Content_Hub`) + Google Sheets (`00_Content_Calendar`)** dùng CLI `gdrive` & `gsheets` (`--setup`, `--dry-run`, đồng bộ live chỉ các dòng `ready` và ghi ngược trạng thái về Sheet).
 * [.agents/skills/facebook-content-scheduler/SKILL.md](file:///home/kane/Documents/TestFacebook/.agents/skills/facebook-content-scheduler/SKILL.md): Antigravity Agent Skill cho luồng Publisher (đồng bộ Google Hub, CSV, kiểm tra token, `--dry-run`, ghi ngược trạng thái).
-* [posts_sample.csv](file:///home/kane/Documents/TestFacebook/posts_sample.csv): File CSV mẫu (gồm bài text, ảnh local [assets/sample_post.png](file:///home/kane/Documents/TestFacebook/assets/sample_post.png), ảnh URL) dùng để kiểm thử.
 * [fb_post.py](file:///home/kane/Documents/TestFacebook/fb_post.py): Script thử nghiệm ban đầu (đọc cấu hình từ `.env`).
 * [.env.example](file:///home/kane/Documents/TestFacebook/.env.example) & [.gitignore](file:///home/kane/Documents/TestFacebook/.gitignore): Mẫu cấu hình (bao gồm `GOOGLE_*`) và quy tắc chặn lộ `.env` / `.cache/`.
 
@@ -88,8 +87,8 @@ Các tệp trong `/home/kane/Documents/TestFacebook`:
 .venv/bin/python sync_google_hub.py
 
 # 5. Hoặc lên lịch trực tiếp từ CSV nội bộ
-.venv/bin/python schedule_posts.py posts_sample.csv --dry-run
-.venv/bin/python schedule_posts.py posts_sample.csv
+.venv/bin/python schedule_posts.py <plan.csv> --dry-run
+.venv/bin/python schedule_posts.py <plan.csv>
 
 # 6. Chạy bộ kiểm thử tự động (unit tests)
 .venv/bin/python -m unittest discover -s tests -v

@@ -42,7 +42,7 @@ Use when syncing posts prepared by the Creator (or Codex) in `00_Content_Calenda
 
 Use when the user asks to write new posts directly on this machine or schedule from a local CSV.
 
-1. Create a dedicated campaign CSV (e.g. `posts_<topic>_YYYYMMDD.csv`, **never overwrite** `posts_sample.csv`) with UTF-8 BOM (`utf-8-sig`) and any generated local images under `assets/`.
+1. Create a dedicated campaign CSV (e.g. `posts_<topic>_YYYYMMDD.csv`) with UTF-8 BOM (`utf-8-sig`) and any generated local images under `assets/`.
 2. Run pre-flight dry-run:
    ```bash
    /home/kane/Documents/TestFacebook/.venv/bin/python /home/kane/Documents/TestFacebook/schedule_posts.py /home/kane/Documents/TestFacebook/<csv_file> --dry-run

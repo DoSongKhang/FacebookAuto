@@ -214,8 +214,8 @@ def _complete_token_exchange_and_save(
     if missing_scopes:
         print(f"   ⚠️ Cảnh báo: thiếu quyền {', '.join(missing_scopes)}")
     print(
-        "\n👉 Bước tiếp theo: chạy thử kiểm tra lịch đăng bằng:\n"
-        f"   python schedule_posts.py posts_sample.csv --dry-run"
+        "\n👉 Bước tiếp theo: chạy thử kiểm tra lịch đăng từ Google Hub bằng:\n"
+        "   .venv/bin/python sync_google_hub.py --dry-run"
     )
     return 0
 
