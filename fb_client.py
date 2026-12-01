@@ -8,11 +8,43 @@ import mimetypes
 import os
 import struct
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import urlparse
 
 import requests
+from requests.adapters import HTTPAdapter
+
+_ORIG_REQUESTS_GET = requests.get
+_ORIG_REQUESTS_POST = requests.post
+_SESSION_LOCK = threading.Lock()
+_HTTP_SESSION: requests.Session | None = None
+
+
+def _get_http_session() -> requests.Session:
+    """Return a thread-safe persistent requests.Session for HTTP Keep-Alive connection pooling."""
+    global _HTTP_SESSION
+    with _SESSION_LOCK:
+        if _HTTP_SESSION is None:
+            session = requests.Session()
+            adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
+            session.mount("https://", adapter)
+            session.mount("http://", adapter)
+            _HTTP_SESSION = session
+        return _HTTP_SESSION
+
+
+def _http_get(url: str, **kwargs: Any) -> requests.Response:
+    if requests.get is not _ORIG_REQUESTS_GET:
+        return requests.get(url, **kwargs)
+    return _get_http_session().get(url, **kwargs)
+
+
+def _http_post(url: str, **kwargs: Any) -> requests.Response:
+    if requests.post is not _ORIG_REQUESTS_POST:
+        return requests.post(url, **kwargs)
+    return _get_http_session().post(url, **kwargs)
 
 PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_ENV_PATH = PROJECT_DIR / ".env"
@@ -231,7 +263,7 @@ def exchange_code_for_user_token(
         "client_secret": app_secret,
         "code": code,
     }
-    response = requests.get(url, params=params, timeout=30)
+    response = _http_get(url, params=params, timeout=30)
     return _parse_meta_response(response)
 
 
@@ -249,7 +281,7 @@ def exchange_to_long_lived_user_token(
         "client_secret": app_secret,
         "fb_exchange_token": short_lived_token,
     }
-    response = requests.get(url, params=params, timeout=30)
+    response = _http_get(url, params=params, timeout=30)
     return _parse_meta_response(response)
 
 
@@ -267,7 +299,7 @@ def fetch_managed_pages(
     next_url: str | None = url
 
     while next_url:
-        response = requests.get(next_url, params=params, timeout=30)
+        response = _http_get(next_url, params=params, timeout=30)
         payload = _parse_meta_response(response)
         data = payload.get("data")
         if isinstance(data, list):
@@ -291,7 +323,7 @@ def debug_token(
         "input_token": input_token,
         "access_token": f"{app_id}|{app_secret}",
     }
-    response = requests.get(url, params=params, timeout=30)
+    response = _http_get(url, params=params, timeout=30)
     payload = _parse_meta_response(response)
     data = payload.get("data")
     return data if isinstance(data, dict) else {}
@@ -308,8 +340,38 @@ def verify_page_token(
         "fields": "id,name",
         "access_token": page_access_token,
     }
-    response = requests.get(url, params=params, timeout=30)
+    response = _http_get(url, params=params, timeout=30)
     return _parse_meta_response(response)
+
+
+def detect_media_extension(file_path: Path) -> str | None:
+    """Detect common image/video extension from the first 16 magic bytes of a file."""
+    path = Path(file_path)
+    if not path.is_file():
+        return None
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(16)
+    except OSError:
+        return None
+
+    if len(head) >= 3 and head[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if len(head) >= 8 and head[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if len(head) >= 6 and head[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif"
+    if len(head) >= 2 and head[:2] == b"BM":
+        return ".bmp"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return ".webp"
+    if len(head) >= 4 and head[:4] in (b"II*\x00", b"MM\x00*"):
+        return ".tiff"
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        if head[8:12] == b"qt  ":
+            return ".mov"
+        return ".mp4"
+    return None
 
 
 def is_http_url(value: str) -> bool:
@@ -343,7 +405,7 @@ def upload_unpublished_photo(
     ref = image_ref.strip()
 
     if is_http_url(ref):
-        response = requests.post(
+        response = _http_post(
             url,
             data={
                 "url": ref,
@@ -361,7 +423,7 @@ def upload_unpublished_photo(
         mime_type, _ = mimetypes.guess_type(img_path.name)
         mime_type = mime_type or "application/octet-stream"
         with img_path.open("rb") as handle:
-            response = requests.post(
+            response = _http_post(
                 url,
                 data={
                     "published": "false",
@@ -400,7 +462,7 @@ def schedule_page_post(
         for idx, fbid in enumerate(media_fbids):
             payload[f"attached_media[{idx}]"] = json.dumps({"media_fbid": str(fbid)})
 
-    response = requests.post(url, data=payload, timeout=30)
+    response = _http_post(url, data=payload, timeout=30)
     data = _parse_meta_response(response)
     post_id = data.get("id")
     if not post_id:
@@ -569,7 +631,7 @@ def schedule_page_video(
             th = stack.enter_context(thumb_path.open("rb"))
             files["thumb"] = (thumb_path.name, th, thumb_mime)
 
-        response = requests.post(url, data=data, files=files or None, timeout=300)
+        response = _http_post(url, data=data, files=files or None, timeout=300)
 
     payload = _parse_meta_response(response)
     video_id = payload.get("id")
@@ -594,7 +656,7 @@ def schedule_page_reel(
     ref = video_ref.strip()
 
     # Step 1: Initialize upload session
-    start_resp = requests.post(
+    start_resp = _http_post(
         reels_url,
         data={
             "upload_phase": "start",
@@ -612,7 +674,7 @@ def schedule_page_reel(
 
     # Step 2: Upload binary or URL via rupload (requires exact OAuth header scheme)
     if is_http_url(ref):
-        upload_resp = requests.post(
+        upload_resp = _http_post(
             upload_url,
             headers={
                 "Authorization": f"OAuth {page_access_token}",
@@ -628,7 +690,7 @@ def schedule_page_reel(
         if file_size <= 0:
             raise ValueError(f"File Reel bị rỗng (0 byte): {video_path}")
         with video_path.open("rb") as handle:
-            upload_resp = requests.post(
+            upload_resp = _http_post(
                 upload_url,
                 headers={
                     "Authorization": f"OAuth {page_access_token}",
@@ -653,6 +715,6 @@ def schedule_page_reel(
     if description:
         finish_data["description"] = description
 
-    finish_resp = requests.post(reels_url, data=finish_data, timeout=60)
+    finish_resp = _http_post(reels_url, data=finish_data, timeout=60)
     _parse_meta_response(finish_resp)
     return video_id

@@ -18,23 +18,21 @@ Use this skill whenever the user asks to check, sync, validate, or schedule Face
 
 Use when syncing posts prepared by the Creator (or Codex) in `00_Content_Calendar`.
 
-1. **Pre-flight Dry-Run (always run first):**
-   ```bash
-   /home/kane/Documents/TestFacebook/.venv/bin/python /home/kane/Documents/TestFacebook/sync_google_hub.py --dry-run
-   ```
-   - Add `--download-for-check` if any `ready` row has `post_type` = `video` or `reel` to inspect MP4 duration (`3–90s`) and vertical `9:16` aspect ratio before publishing.
+1. **Preview-only vs One-Pass Check & Publish:**
+   - **If the user asks to preview/check only**, run:
+     ```bash
+     /home/kane/Documents/TestFacebook/.venv/bin/python /home/kane/Documents/TestFacebook/sync_google_hub.py --dry-run
+     ```
+     *(Add `--download-for-check` if any `ready` row is `video` or `reel` to inspect MP4 duration `3–90s` and `9:16` ratio).*
+   - **If the user explicitly asks to check and publish/sync now**, run `sync_google_hub.py` directly in **1 pass** (it already reads bounded Sheet ranges + checks Meta token in parallel, downloads Drive media via magic-byte detection, enforces fail-fast pre-flight validation before any Meta write call, and flushes status write-back in one batch):
+     ```bash
+     /home/kane/Documents/TestFacebook/.venv/bin/python /home/kane/Documents/TestFacebook/sync_google_hub.py
+     ```
 2. **Handle Auth Blocks cleanly:**
    - If `gdrive` or `gsheets` reports missing authentication, show the exact `<plugin-card catalog-id="..."></plugin-card>` card on its own line and wait for the user to sign in.
    - If Meta returns `Error 190`, stop immediately and instruct the user to run `/home/kane/Documents/TestFacebook/.venv/bin/python /home/kane/Documents/TestFacebook/auth_token.py --exchange`.
-3. **Live Sync (only `status = ready` rows):**
-   ```bash
-   /home/kane/Documents/TestFacebook/.venv/bin/python /home/kane/Documents/TestFacebook/sync_google_hub.py
-   ```
-4. **Verify Sheet Write-Back & Report:**
-   ```bash
-   gsheets readonly read 1Wnx2hUlbREcTLI3xtk-gCf4iFJnGGzbhhrTWmEpsQb8 'Content_Calendar!A1:K50'
-   ```
-   Report every scheduled row (`id`, `post_type`, `scheduled_time`, `post_id`) and any `failed` rows with their `error` message.
+3. **Report Output:**
+   - Summarize every scheduled row (`id`, `post_type`, `scheduled_time`, `post_id`) and any `failed` rows (`error`) directly from `sync_google_hub.py` output (run an extra `gsheets readonly read` only when you need to double-check raw Sheet formatting).
 
 ---
 

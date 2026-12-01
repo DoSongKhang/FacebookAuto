@@ -11,7 +11,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
@@ -24,6 +26,7 @@ from fb_client import (
     DEFAULT_PAGE_ID,
     PROJECT_DIR,
     MetaAPIError,
+    detect_media_extension,
     is_http_url,
     load_env,
     mask_token,
@@ -37,7 +40,6 @@ from schedule_posts import (
     execute_planned_item,
     parse_images,
     print_plan_summary,
-    verify_page_token as _verify_unused,  # noqa: F401
 )
 
 HUB_FOLDER_NAME = "Facebook_Content_Hub"
@@ -57,9 +59,13 @@ CANONICAL_HEADERS = [
     "error",
 ]
 CACHE_DIR = PROJECT_DIR / ".cache" / "media"
+SHEET_PAGE_SIZE = 200
+WRITEBACK_BATCH_SIZE = 10
 
 MD_LINK_RE = re.compile(r"\[[^\]]*\]\((https?://[^)\s]+)\)")
-DRIVE_FILE_D_RE = re.compile(r"https?://(?:drive|docs)\.google\.com/(?:file|spreadsheets|document|presentation)/d/([a-zA-Z0-9_-]+)")
+DRIVE_FILE_D_RE = re.compile(
+    r"https?://(?:drive|docs)\.google\.com/(?:file|spreadsheets|document|presentation)/d/([a-zA-Z0-9_-]+)"
+)
 GOOGLE_ID_RE = re.compile(r"\b([a-zA-Z0-9_-]{20,})\b")
 
 
@@ -150,7 +156,8 @@ def build_status_batch_ops(
     error: str,
 ) -> list[dict[str, Any]]:
     """Build narrow `gsheets mutate batch` ops writing only status, post_id, and error."""
-    col_values = {"status": status, "post_id": post_id, "error": error}
+    safe_post_id = f"'{post_id}" if (post_id.isdigit() and len(post_id) >= 12) else post_id
+    col_values = {"status": status, "post_id": safe_post_id, "error": error}
     found: list[tuple[int, str, str]] = []
     for name in ("status", "post_id", "error"):
         if name in headers:
@@ -301,7 +308,18 @@ def _search_drive_file_by_name(
     filename: str,
     drive_folder_id: str,
     runner: Callable[[list[str]], str],
+    search_cache: dict[str, dict[str, Any]] | None = None,
+    search_lock: threading.Lock | None = None,
 ) -> dict[str, Any]:
+    if search_cache is not None:
+        if search_lock:
+            with search_lock:
+                cached = search_cache.get(filename)
+        else:
+            cached = search_cache.get(filename)
+        if cached is not None:
+            return cached
+
     out = runner(["gdrive", "readonly", "search", "--name-contains", filename, "--json"])
     payload = _extract_json_payload(out)
     items: list[dict[str, Any]] = []
@@ -319,13 +337,88 @@ def _search_drive_file_by_name(
             f"Không tìm thấy file '{filename}' trên Google Drive (hãy kiểm tra tên file và quyền chia sẻ)."
         )
 
+    chosen = exact[0]
     if drive_folder_id:
         for item in exact:
             parents = item.get("parents") or []
             if drive_folder_id in parents:
-                return item
+                chosen = item
+                break
 
-    return exact[0]
+    if search_cache is not None:
+        if search_lock:
+            with search_lock:
+                search_cache[filename] = chosen
+        else:
+            search_cache[filename] = chosen
+
+    return chosen
+
+
+def _fetch_drive_remote_name(file_id: str, runner: Callable[[list[str]], str]) -> str:
+    info_out = runner(["gdrive", "readonly", "info", file_id, "--json"])
+    info_data = _extract_json_payload(info_out)
+    if isinstance(info_data, dict) and isinstance(info_data.get("file"), dict):
+        info_data = info_data["file"]
+    return (str(info_data.get("name", "")) if isinstance(info_data, dict) else "") or f"{file_id}.bin"
+
+
+def _resolve_single_media_item(
+    idx: int,
+    entry: str,
+    drive_folder_id: str,
+    cache_dir: Path,
+    base_dir: Path,
+    runner: Callable[[list[str]], str],
+    download: bool,
+    search_cache: dict[str, dict[str, Any]] | None = None,
+    search_lock: threading.Lock | None = None,
+) -> str:
+    file_id = extract_drive_file_id(entry)
+    if file_id:
+        if not download:
+            remote_name = _fetch_drive_remote_name(file_id, runner=runner)
+            return f"drive://{file_id}/{_sanitize_filename(remote_name, f'{file_id}.bin')}"
+
+        # Single-call Drive download: download first, detect extension from magic bytes, fallback to info
+        tmp_dest = cache_dir / f"{idx:02d}_{file_id}.part"
+        runner(["gdrive", "readonly", "download", file_id, "--out", str(tmp_dest)])
+        detected_ext = detect_media_extension(tmp_dest)
+        if detected_ext:
+            final_dest = cache_dir / f"{idx:02d}_{file_id}{detected_ext}"
+        else:
+            remote_name = _fetch_drive_remote_name(file_id, runner=runner)
+            final_dest = cache_dir / f"{idx:02d}_{_sanitize_filename(remote_name, f'{file_id}.bin')}"
+        if tmp_dest.exists():
+            os.replace(tmp_dest, final_dest)
+        return str(final_dest)
+
+    if is_http_url(entry):
+        return entry
+
+    local_candidate = resolve_local_image(entry, base_dir)
+    if local_candidate.is_file():
+        return str(local_candidate)
+
+    # Treat bare filename as a file placed by Creator inside Google Drive
+    found = _search_drive_file_by_name(
+        entry,
+        drive_folder_id=drive_folder_id,
+        runner=runner,
+        search_cache=search_cache,
+        search_lock=search_lock,
+    )
+    found_id = str(found.get("id") or "").strip()
+    if not found_id:
+        raise FileNotFoundError(f"Kết quả tìm kiếm Drive cho '{entry}' không có file ID.")
+
+    if not download:
+        return f"drive://{found_id}/{_sanitize_filename(entry, found_id)}"
+
+    local_name = f"{idx:02d}_{_sanitize_filename(entry, found_id)}"
+    dest = cache_dir / local_name
+    runner(["gdrive", "readonly", "download", found_id, "--out", str(dest)])
+    return str(dest)
 
 
 def resolve_hub_media(
@@ -335,62 +428,51 @@ def resolve_hub_media(
     base_dir: Path = PROJECT_DIR,
     runner: Callable[[list[str]], str] = run_plugin_cli,
     download: bool = True,
+    search_cache: dict[str, dict[str, Any]] | None = None,
+    search_lock: threading.Lock | None = None,
 ) -> str:
     """Resolve pipe-delimited Drive URLs/filenames/HTTP URLs into local cached paths or URLs."""
     items = parse_images(raw_ref)
     if not items:
         return ""
 
-    resolved_items: list[str] = []
     if download:
         cache_dir.mkdir(parents=True, exist_ok=True)
 
-    for idx, entry in enumerate(items, start=1):
-        file_id = extract_drive_file_id(entry)
-        if file_id:
-            info_out = runner(["gdrive", "readonly", "info", file_id, "--json"])
-            info_data = _extract_json_payload(info_out)
-            if isinstance(info_data, dict) and isinstance(info_data.get("file"), dict):
-                info_data = info_data["file"]
-            remote_name = (
-                str(info_data.get("name", "")) if isinstance(info_data, dict) else ""
-            ) or f"{file_id}.bin"
+    if len(items) == 1:
+        return _resolve_single_media_item(
+            1,
+            items[0],
+            drive_folder_id=drive_folder_id,
+            cache_dir=cache_dir,
+            base_dir=base_dir,
+            runner=runner,
+            download=download,
+            search_cache=search_cache,
+            search_lock=search_lock,
+        )
 
-            if not download:
-                resolved_items.append(f"drive://{file_id}/{_sanitize_filename(remote_name, f'{file_id}.bin')}")
-                continue
+    ordered: list[str] = [""] * len(items)
+    with ThreadPoolExecutor(max_workers=min(4, len(items))) as pool:
+        future_to_pos = {
+            pool.submit(
+                _resolve_single_media_item,
+                idx + 1,
+                entry,
+                drive_folder_id,
+                cache_dir,
+                base_dir,
+                runner,
+                download,
+                search_cache,
+                search_lock,
+            ): idx
+            for idx, entry in enumerate(items)
+        }
+        for future in as_completed(future_to_pos):
+            ordered[future_to_pos[future]] = future.result()
 
-            local_name = f"{idx:02d}_{_sanitize_filename(remote_name, f'{file_id}.bin')}"
-            dest = cache_dir / local_name
-            runner(["gdrive", "readonly", "download", file_id, "--out", str(dest)])
-            resolved_items.append(str(dest))
-            continue
-
-        if is_http_url(entry):
-            resolved_items.append(entry)
-            continue
-
-        local_candidate = resolve_local_image(entry, base_dir)
-        if local_candidate.is_file():
-            resolved_items.append(str(local_candidate))
-            continue
-
-        # Treat bare filename as a file placed by Creator inside Google Drive
-        found = _search_drive_file_by_name(entry, drive_folder_id=drive_folder_id, runner=runner)
-        found_id = str(found.get("id") or "").strip()
-        if not found_id:
-            raise FileNotFoundError(f"Kết quả tìm kiếm Drive cho '{entry}' không có file ID.")
-
-        if not download:
-            resolved_items.append(f"drive://{found_id}/{_sanitize_filename(entry, found_id)}")
-            continue
-
-        local_name = f"{idx:02d}_{_sanitize_filename(entry, found_id)}"
-        dest = cache_dir / local_name
-        runner(["gdrive", "readonly", "download", found_id, "--out", str(dest)])
-        resolved_items.append(str(dest))
-
-    return "|".join(resolved_items)
+    return "|".join(ordered)
 
 
 def _run_gsheets_batch(
@@ -401,7 +483,7 @@ def _run_gsheets_batch(
     if not ops:
         return
     with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=False) as handle:
-        json.dump(ops, handle, ensure_ascii=False, indent=2)
+        json.dump(ops, handle, ensure_ascii=False)
         tmp_path = Path(handle.name)
     try:
         runner(["gsheets", "mutate", "batch", sheet_id, "-f", str(tmp_path)])
@@ -668,13 +750,39 @@ def _load_sheet_rows(
     sheet_id: str,
     tab_name: str,
     runner: Callable[[list[str]], str],
+    page_size: int = SHEET_PAGE_SIZE,
 ) -> tuple[list[str], list[tuple[int, dict[str, str]]]]:
-    raw = runner(["gsheets", "readonly", "read-all", sheet_id, "--markdown-links", "--json"])
-    payload = _extract_json_payload(raw)
-    if payload is None:
-        raise ValueError("Google Sheets trả về dữ liệu không phải JSON hợp lệ.")
-    rows_2d = _extract_tab_rows(payload, tab_name=tab_name)
-    return parse_sheet_table(rows_2d)
+    """Fetch bounded pages via `read-links` (much faster than `read-all` across 1,000 empty rows)."""
+    tab_ref = _format_a1_tab(tab_name)
+    all_rows: list[list[Any]] = []
+    start_row = 1
+
+    while True:
+        end_row = start_row + page_size - 1
+        raw = runner(
+            ["gsheets", "readonly", "read-links", sheet_id, f"{tab_ref}!A{start_row}:K{end_row}", "--json"]
+        )
+        payload = _extract_json_payload(raw)
+        if payload is None:
+            raise ValueError("Google Sheets trả về dữ liệu không phải JSON hợp lệ.")
+        chunk = _extract_tab_rows(payload, tab_name=tab_name)
+        all_rows.extend(chunk)
+
+        if len(chunk) < page_size:
+            break
+        tail_rows = chunk[-10:]
+        if all(all(cell is None or not str(cell).strip() for cell in row) for row in tail_rows):
+            break
+        start_row = end_row + 1
+
+    return parse_sheet_table(all_rows)
+
+
+def _format_marker_url(marker: str) -> str:
+    if not marker.startswith("drive://"):
+        return marker
+    parts = marker.split("/")
+    return f"https://drive.google.com/file/d/{parts[2]}/{parts[3]}"
 
 
 def _prepare_rows_with_media(
@@ -686,66 +794,77 @@ def _prepare_rows_with_media(
     download_media: bool,
     runner: Callable[[list[str]], str],
 ) -> tuple[list[dict[str, str]], list[int], list[str], list[Path]]:
-    """Resolve Drive media for runnable rows; return (row_dicts, row_nums, media_errors, cached_dirs)."""
-    prepared_dicts: list[dict[str, str]] = []
-    row_nums: list[int] = []
+    """Resolve Drive media concurrently for runnable rows while preserving row ordering."""
+    prepared_dicts: list[dict[str, str]] = [dict(row_dict) for _, row_dict in row_pairs]
+    row_nums: list[int] = [sheet_row_num for sheet_row_num, _ in row_pairs]
     media_errors: list[str] = []
     cached_dirs: list[Path] = []
+    search_cache: dict[str, dict[str, Any]] = {}
+    search_lock = threading.Lock()
 
-    for sheet_row_num, row_dict in row_pairs:
-        row_copy = dict(row_dict)
-        status = row_copy.get("status", "").strip().lower()
-        should_resolve = force or (status == "ready" if only_ready else status not in {"draft", "review", "scheduled", "skipped", "cancelled"})
+    tasks: list[tuple[int, str, str, str, Path]] = []
+    for idx, (sheet_row_num, row_dict) in enumerate(row_pairs):
+        status = row_dict.get("status", "").strip().lower()
+        should_resolve = force or (
+            status == "ready"
+            if only_ready
+            else status not in {"draft", "review", "scheduled", "skipped", "cancelled"}
+        )
+        if not should_resolve:
+            continue
 
-        if should_resolve:
-            row_id = row_copy.get("id", "").strip() or f"row_{sheet_row_num}"
-            row_cache = cache_dir / re.sub(r"[^\w.\-]+", "_", row_id)
-            if download_media:
-                cached_dirs.append(row_cache)
+        row_id = row_dict.get("id", "").strip() or f"row_{sheet_row_num}"
+        row_cache = cache_dir / re.sub(r"[^\w.\-]+", "_", row_id)
+        if download_media:
+            cached_dirs.append(row_cache)
 
-            raw_media = row_copy.get("media_links", "").strip() or row_copy.get("images", "").strip()
-            if raw_media:
-                try:
-                    resolved_media = resolve_hub_media(
-                        raw_media,
-                        drive_folder_id=drive_folder_id,
-                        cache_dir=row_cache,
-                        base_dir=PROJECT_DIR,
-                        runner=runner,
-                        download=download_media,
-                    )
-                    if not download_media and "drive://" in resolved_media:
-                        # Keep verified filename extension in marker URL for dry-run checks
-                        parts = [
-                            (f"https://drive.google.com/file/d/{p.split('/')[2]}/{p.split('/')[3]}" if p.startswith("drive://") else p)
-                            for p in resolved_media.split("|")
-                        ]
-                        resolved_media = "|".join(parts)
-                    row_copy["media_links"] = resolved_media
-                except (FileNotFoundError, RuntimeError, ValueError) as exc:
-                    media_errors.append(f"[{row_id}] Lỗi kiểm tra/tải media_links: {exc}")
+        raw_media = row_dict.get("media_links", "").strip() or row_dict.get("images", "").strip()
+        if raw_media:
+            tasks.append((idx, row_id, "media_links", raw_media, row_cache))
 
-            raw_thumb = row_copy.get("thumbnail_link", "").strip()
-            if raw_thumb:
-                try:
-                    resolved_thumb = resolve_hub_media(
-                        raw_thumb,
-                        drive_folder_id=drive_folder_id,
-                        cache_dir=row_cache / "thumb",
-                        base_dir=PROJECT_DIR,
-                        runner=runner,
-                        download=download_media,
-                    )
-                    if not download_media and resolved_thumb.startswith("drive://"):
-                        parts = resolved_thumb.split("/")
-                        resolved_thumb = f"https://drive.google.com/file/d/{parts[2]}/{parts[3]}"
-                    row_copy["thumbnail_link"] = resolved_thumb
-                except (FileNotFoundError, RuntimeError, ValueError) as exc:
-                    media_errors.append(f"[{row_id}] Lỗi kiểm tra/tải thumbnail_link: {exc}")
+        raw_thumb = row_dict.get("thumbnail_link", "").strip()
+        if raw_thumb:
+            tasks.append((idx, row_id, "thumbnail_link", raw_thumb, row_cache / "thumb"))
 
-        prepared_dicts.append(row_copy)
-        row_nums.append(sheet_row_num)
+    if not tasks:
+        return prepared_dicts, row_nums, media_errors, cached_dirs
 
+    def _run_task(task: tuple[int, str, str, str, Path]) -> str:
+        _, _, _, raw_val, target_cache = task
+        resolved = resolve_hub_media(
+            raw_val,
+            drive_folder_id=drive_folder_id,
+            cache_dir=target_cache,
+            base_dir=PROJECT_DIR,
+            runner=runner,
+            download=download_media,
+            search_cache=search_cache,
+            search_lock=search_lock,
+        )
+        if not download_media and "drive://" in resolved:
+            resolved = "|".join(_format_marker_url(p) for p in resolved.split("|"))
+        return resolved
+
+    if len(tasks) == 1:
+        row_pos, row_id, field_name, _, _ = tasks[0]
+        try:
+            prepared_dicts[row_pos][field_name] = _run_task(tasks[0])
+        except (FileNotFoundError, RuntimeError, ValueError) as exc:
+            media_errors.append(f"[{row_id}] Lỗi kiểm tra/tải {field_name}: {exc}")
+        return prepared_dicts, row_nums, media_errors, cached_dirs
+
+    ordered_errors: list[tuple[int, str]] = []
+    with ThreadPoolExecutor(max_workers=min(4, len(tasks))) as pool:
+        future_to_task = {pool.submit(_run_task, task): task for task in tasks}
+        for future in as_completed(future_to_task):
+            row_pos, row_id, field_name, _, _ = future_to_task[future]
+            try:
+                prepared_dicts[row_pos][field_name] = future.result()
+            except (FileNotFoundError, RuntimeError, ValueError) as exc:
+                ordered_errors.append((row_pos, f"[{row_id}] Lỗi kiểm tra/tải {field_name}: {exc}"))
+
+    ordered_errors.sort(key=lambda pair: pair[0])
+    media_errors.extend(msg for _, msg in ordered_errors)
     return prepared_dicts, row_nums, media_errors, cached_dirs
 
 
@@ -754,6 +873,7 @@ def run_sync(
     runner: Callable[[list[str]], str] = run_plugin_cli,
 ) -> int:
     """Read Content Calendar from Google Sheets, validate ready rows, schedule on Meta, and update Sheet."""
+    t_total_start = time.perf_counter()
     env = load_env(Path(args.env_file))
     sheet_id = (args.sheet_id or env.get("GOOGLE_SHEET_ID") or "").strip()
     drive_folder_id = (args.folder_id or env.get("GOOGLE_DRIVE_FOLDER_ID") or "").strip()
@@ -764,8 +884,30 @@ def run_sync(
         print("👉 Hãy chạy trước: .venv/bin/python sync_google_hub.py --setup")
         return 1
 
+    page_id = env.get("META_PAGE_ID", "").strip() or DEFAULT_PAGE_ID
+    page_token = env.get("META_PAGE_ACCESS_TOKEN", "").strip()
+    api_version = env.get("META_API_VERSION", "").strip() or DEFAULT_API_VERSION
+    should_verify_token = bool(page_token) and not (args.dry_run and args.skip_token_check)
+
+    # Stage 1: Parallel Sheet read + Meta token verification
+    t_stage1_start = time.perf_counter()
     print(f"🔍 Đang đọc Google Sheet ({sheet_id}, tab '{tab_name}')...")
-    headers, row_pairs = _load_sheet_rows(sheet_id, tab_name=tab_name, runner=runner)
+    page_info: dict[str, Any] | None = None
+    token_error: MetaAPIError | None = None
+
+    if should_verify_token:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            sheet_future = pool.submit(_load_sheet_rows, sheet_id, tab_name, runner)
+            token_future = pool.submit(verify_page_token, page_id, page_token, api_version)
+            headers, row_pairs = sheet_future.result()
+            try:
+                page_info = token_future.result()
+            except MetaAPIError as exc:
+                token_error = exc
+    else:
+        headers, row_pairs = _load_sheet_rows(sheet_id, tab_name=tab_name, runner=runner)
+    t_stage1 = time.perf_counter() - t_stage1_start
+
     if not headers or "scheduled_time" not in headers:
         print("❌ Google Sheet chưa có dòng tiêu đề chuẩn (thiếu cột 'scheduled_time').")
         return 1
@@ -773,7 +915,25 @@ def run_sync(
     only_ready = not args.include_all_pending
     download_media = (not args.dry_run) or args.download_for_check
 
-    prepared_dicts, row_nums, media_errors, cached_dirs = _prepare_rows_with_media(
+    # Fail fast before downloading large media if live mode already detected an invalid token
+    if not args.dry_run and token_error is not None:
+        has_candidate = any(
+            args.force
+            or (
+                row.get("status", "").strip().lower() == "ready"
+                if only_ready
+                else row.get("status", "").strip().lower()
+                not in {"draft", "review", "scheduled", "skipped", "cancelled"}
+            )
+            for _, row in row_pairs
+        )
+        if has_candidate:
+            print(f"❌ Kiểm tra token thất bại: {token_error}")
+            return 1
+
+    # Stage 2: Parallel Drive media prep + Pre-flight validation
+    t_media_start = time.perf_counter()
+    prepared_dicts, row_nums, media_errors, _ = _prepare_rows_with_media(
         row_pairs=row_pairs,
         drive_folder_id=drive_folder_id,
         cache_dir=CACHE_DIR,
@@ -792,6 +952,8 @@ def run_sync(
         only_ready=only_ready,
         row_numbers=row_nums,
     )
+    t_media = time.perf_counter() - t_media_start
+
     print_plan_summary(planned, skipped_count=skipped_count, total_rows=len(prepared_dicts))
 
     if media_errors:
@@ -807,112 +969,130 @@ def run_sync(
     if args.dry_run:
         if args.skip_token_check:
             print("ℹ️ Đã bỏ qua kiểm tra token (--skip-token-check).")
-        else:
-            page_id = env.get("META_PAGE_ID", "").strip() or DEFAULT_PAGE_ID
-            page_token = env.get("META_PAGE_ACCESS_TOKEN", "").strip()
-            api_version = env.get("META_API_VERSION", "").strip() or DEFAULT_API_VERSION
-            if not page_token:
-                print("ℹ️ Chưa có META_PAGE_ACCESS_TOKEN trong .env.")
-            else:
-                try:
-                    info = verify_page_token(page_id, page_token, api_version=api_version)
-                    print(
-                        f"✅ Token hợp lệ ({mask_token(page_token)}) — Fanpage: "
-                        f"{info.get('name', '(Không tên)')} (ID: {info.get('id', page_id)})"
-                    )
-                except MetaAPIError as exc:
-                    print(f"⚠️ Token Meta chưa dùng được: {exc}")
+        elif not page_token:
+            print("ℹ️ Chưa có META_PAGE_ACCESS_TOKEN trong .env.")
+        elif token_error is not None:
+            print(f"⚠️ Token Meta chưa dùng được: {token_error}")
+        elif page_info is not None:
+            print(
+                f"✅ Token hợp lệ ({mask_token(page_token)}) — Fanpage: "
+                f"{page_info.get('name', '(Không tên)')} (ID: {page_info.get('id', page_id)})"
+            )
+        t_total = time.perf_counter() - t_total_start
+        print(
+            f"⏱️ Thời gian: đọc Sheet+Token={t_stage1:.2f}s | chuẩn bị Media={t_media:.2f}s | Tổng={t_total:.2f}s"
+        )
         print("🧪 CHẾ ĐỘ DRY-RUN: Không gửi bài lên Meta và không chỉnh sửa Google Sheet.")
         return 0
 
     if not planned:
+        t_total = time.perf_counter() - t_total_start
         print("✅ Không có dòng nào ở trạng thái 'ready' cần lên lịch.")
+        print(f"⏱️ Thời gian: đọc Sheet+Token={t_stage1:.2f}s | Tổng={t_total:.2f}s")
         return 0
 
-    page_id = env.get("META_PAGE_ID", "").strip() or DEFAULT_PAGE_ID
-    page_token = env.get("META_PAGE_ACCESS_TOKEN", "").strip()
-    api_version = env.get("META_API_VERSION", "").strip() or DEFAULT_API_VERSION
     if not page_token:
         print("❌ Thiếu META_PAGE_ACCESS_TOKEN trong .env.")
         print("👉 Hãy chạy trước: .venv/bin/python auth_token.py --exchange")
         return 1
 
-    print(f"🔍 Đang kiểm tra Page Access Token ({mask_token(page_token)})...")
-    try:
-        page_info = verify_page_token(page_id, page_token, api_version=api_version)
-    except MetaAPIError as exc:
-        print(f"❌ Kiểm tra token thất bại: {exc}")
-        return 1
-
-    print(
-        f"✅ Kết nối Fanpage: {page_info.get('name', '(Không tên)')} (ID: {page_info.get('id', page_id)})"
-    )
+    if page_info is not None:
+        print(
+            f"✅ Kết nối Fanpage: {page_info.get('name', '(Không tên)')} (ID: {page_info.get('id', page_id)})"
+        )
     print(f"\n🚀 Bắt đầu lên lịch {len(planned)} bài viết từ Google Sheet...\n")
 
     scheduled_count = 0
     failed_count = 0
     aborted_token = False
+    pending_ops: list[dict[str, Any]] = []
+    t_publish = 0.0
+    t_writeback = 0.0
 
-    for pos, item in enumerate(planned):
-        assert item.scheduled_dt is not None
-        print(f"[{pos + 1}/{len(planned)}] Đang xử lý '{item.row_id}' (hàng {item.row_index}, {item.post_type})...")
-        row_cache = CACHE_DIR / re.sub(r"[^\w.\-]+", "_", item.row_id)
+    try:
+        t_pub_start = time.perf_counter()
+        for pos, item in enumerate(planned):
+            assert item.scheduled_dt is not None
+            print(f"[{pos + 1}/{len(planned)}] Đang xử lý '{item.row_id}' (hàng {item.row_index}, {item.post_type})...")
+            row_cache = CACHE_DIR / re.sub(r"[^\w.\-]+", "_", item.row_id)
 
-        try:
-            post_id = execute_planned_item(
-                item=item,
-                default_page_id=page_id,
-                page_token=page_token,
-                base_dir=PROJECT_DIR,
-                api_version=api_version,
-            )
-            ops = build_status_batch_ops(
-                tab_name=tab_name,
-                headers=headers,
-                sheet_row_num=item.row_index,
-                status="scheduled",
-                post_id=post_id,
-                error="",
-            )
-            _run_gsheets_batch(sheet_id, ops, runner=runner)
-            scheduled_count += 1
-            print(
-                f"   ✅ Thành công! Giờ đăng: {item.scheduled_dt.strftime('%Y-%m-%d %H:%M:%S')} | ID: {post_id}"
-            )
-            if not args.keep_cache and row_cache.exists():
-                shutil.rmtree(row_cache, ignore_errors=True)
-        except (MetaAPIError, FileNotFoundError, ValueError, requests.RequestException, RuntimeError) as exc:
-            failed_count += 1
-            err_text = str(exc)[:300]
             try:
-                ops = build_status_batch_ops(
-                    tab_name=tab_name,
-                    headers=headers,
-                    sheet_row_num=item.row_index,
-                    status="failed",
-                    post_id="",
-                    error=err_text,
+                post_id = execute_planned_item(
+                    item=item,
+                    default_page_id=page_id,
+                    page_token=page_token,
+                    base_dir=PROJECT_DIR,
+                    api_version=api_version,
                 )
-                _run_gsheets_batch(sheet_id, ops, runner=runner)
-            except RuntimeError as sheet_err:
-                print(f"   ⚠️ Không ghi được trạng thái lỗi lên Sheet: {sheet_err}")
-
-            print(f"   ❌ Thất bại: {err_text}")
-            if isinstance(exc, MetaAPIError) and exc.is_token_expired:
-                aborted_token = True
+                pending_ops.extend(
+                    build_status_batch_ops(
+                        tab_name=tab_name,
+                        headers=headers,
+                        sheet_row_num=item.row_index,
+                        status="scheduled",
+                        post_id=post_id,
+                        error="",
+                    )
+                )
+                scheduled_count += 1
                 print(
-                    "\n🛑 Token đã hết hạn hoặc bị thu hồi (Error 190). Dừng batch ngay.\n"
-                    "👉 Chạy `auth_token.py --exchange` rồi chạy lại `sync_google_hub.py`."
+                    f"   ✅ Thành công! Giờ đăng: {item.scheduled_dt.strftime('%Y-%m-%d %H:%M:%S')} | ID: {post_id}"
                 )
-                break
+                if not args.keep_cache and row_cache.exists():
+                    shutil.rmtree(row_cache, ignore_errors=True)
+            except (MetaAPIError, FileNotFoundError, ValueError, requests.RequestException, RuntimeError) as exc:
+                failed_count += 1
+                err_text = str(exc)[:300]
+                pending_ops.extend(
+                    build_status_batch_ops(
+                        tab_name=tab_name,
+                        headers=headers,
+                        sheet_row_num=item.row_index,
+                        status="failed",
+                        post_id="",
+                        error=err_text,
+                    )
+                )
+                print(f"   ❌ Thất bại: {err_text}")
+                if isinstance(exc, MetaAPIError) and exc.is_token_expired:
+                    aborted_token = True
+                    print(
+                        "\n🛑 Token đã hết hạn hoặc bị thu hồi (Error 190). Dừng batch ngay.\n"
+                        "👉 Chạy `auth_token.py --exchange` rồi chạy lại `sync_google_hub.py`."
+                    )
+                    break
 
-        if pos < len(planned) - 1 and args.delay > 0:
-            time.sleep(args.delay)
+            if len(pending_ops) >= WRITEBACK_BATCH_SIZE:
+                t_wb_start = time.perf_counter()
+                try:
+                    _run_gsheets_batch(sheet_id, pending_ops, runner=runner)
+                except RuntimeError as sheet_err:
+                    print(f"   ⚠️ Không ghi được trạng thái lên Sheet: {sheet_err}")
+                t_writeback += time.perf_counter() - t_wb_start
+                pending_ops.clear()
 
+            if pos < len(planned) - 1 and args.delay > 0:
+                time.sleep(args.delay)
+
+        t_publish = time.perf_counter() - t_pub_start - t_writeback
+    finally:
+        if pending_ops:
+            t_wb_start = time.perf_counter()
+            try:
+                _run_gsheets_batch(sheet_id, pending_ops, runner=runner)
+            except RuntimeError as sheet_err:
+                print(f"   ⚠️ Không ghi được trạng thái lên Sheet: {sheet_err}")
+            t_writeback += time.perf_counter() - t_wb_start
+
+    t_total = time.perf_counter() - t_total_start
     print("\n📊 KẾT QUẢ ĐỒNG BỘ GOOGLE HUB:")
     print(f"   • Thành công (scheduled): {scheduled_count}")
     print(f"   • Bỏ qua sẵn (skipped):   {skipped_count}")
     print(f"   • Thất bại (failed):      {failed_count}")
+    print(
+        f"⏱️ Thời gian: đọc Sheet+Token={t_stage1:.2f}s | chuẩn bị Media={t_media:.2f}s | "
+        f"đăng Meta={t_publish:.2f}s | ghi Sheet={t_writeback:.2f}s | Tổng={t_total:.2f}s"
+    )
 
     return 1 if (failed_count > 0 or aborted_token) else 0
 
@@ -959,7 +1139,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sheet-id", help="Ghi đè GOOGLE_SHEET_ID trong .env.")
     parser.add_argument("--folder-id", help="Ghi đè GOOGLE_DRIVE_FOLDER_ID trong .env.")
     parser.add_argument("--tab", help=f"Tên tab trên Google Sheet (mặc định: {CALENDAR_TAB_NAME}).")
-    parser.add_argument("--delay", type=float, default=1.0, help="Thời gian nghỉ (giây) giữa mỗi bài (mặc định: 1.0).")
+    parser.add_argument("--delay", type=float, default=0.25, help="Thời gian nghỉ (giây) giữa mỗi bài (mặc định: 0.25).")
     parser.add_argument(
         "--env-file",
         default=str(DEFAULT_ENV_PATH),

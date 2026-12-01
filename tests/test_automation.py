@@ -11,6 +11,7 @@ import stat
 import struct
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -933,45 +934,43 @@ class TestSyncGoogleHub(unittest.TestCase):
                 env_path=env_path,
             )
 
-            sheet_json = {
-                "Content_Calendar": [
-                    sync_google_hub.CANONICAL_HEADERS,
-                    [
-                        "20261201_01",
-                        "text",
-                        "+20m",
-                        "",
-                        "Still draft",
-                        "",
-                        "",
-                        "",
-                        "draft",
-                        "",
-                        "",
-                    ],
-                    [
-                        "20261201_02",
-                        "reel",
-                        "+25m",
-                        "Reel Hai San",
-                        "Caption reel",
-                        "[reel.mp4](https://drive.google.com/file/d/DRIVE_REEL_1/view)",
-                        "",
-                        "",
-                        "ready",
-                        "",
-                        "",
-                    ],
-                ]
-            }
+            sheet_rows = [
+                sync_google_hub.CANONICAL_HEADERS,
+                [
+                    "20261201_01",
+                    "text",
+                    "+20m",
+                    "",
+                    "Still draft",
+                    "",
+                    "",
+                    "",
+                    "draft",
+                    "",
+                    "",
+                ],
+                [
+                    "20261201_02",
+                    "reel",
+                    "+25m",
+                    "Reel Hai San",
+                    "Caption reel",
+                    "[reel.mp4](https://drive.google.com/file/d/DRIVE_REEL_1/view)",
+                    "",
+                    "",
+                    "ready",
+                    "",
+                    "",
+                ],
+            ]
 
             batch_payloads: list[list[dict]] = []
 
             def fake_runner(cmd: list[str]) -> str:
-                if cmd[:3] == ["gsheets", "readonly", "read-all"]:
-                    return json.dumps(sheet_json)
+                if cmd[:3] == ["gsheets", "readonly", "read-links"]:
+                    return json.dumps(sheet_rows)
                 if cmd[:3] == ["gdrive", "readonly", "info"]:
-                    return json.dumps({"id": "DRIVE_REEL_1", "name": "hai_san_reel.mp4"})
+                    raise AssertionError("gdrive readonly info should be skipped when magic bytes identify MP4!")
                 if cmd[:3] == ["gdrive", "readonly", "download"]:
                     out_idx = cmd.index("--out") + 1
                     dest = Path(cmd[out_idx])
@@ -1006,8 +1005,199 @@ class TestSyncGoogleHub(unittest.TestCase):
             self.assertEqual(len(batch_payloads), 1)
             self.assertEqual(batch_payloads[0][0]["range"], "Content_Calendar!I3:K3")
             self.assertEqual(batch_payloads[0][0]["data"], [["scheduled", "reel_post_777", ""]])
+            self.assertIn("Thời gian:", buf.getvalue())
             # Cache cleaned up after successful publish
             self.assertFalse((cache_dir / "20261201_02").exists())
+
+
+class TestPerformanceOptimizations(unittest.TestCase):
+    def test_detect_media_extension_magic_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cases = [
+                ("a.bin", b"\xff\xd8\xff\xe0rest", ".jpg"),
+                ("b.bin", b"\x89PNG\r\n\x1a\nrest", ".png"),
+                ("c.bin", b"GIF89arest", ".gif"),
+                ("d.bin", b"RIFF1234WEBPrest", ".webp"),
+                ("e.bin", b"\x00\x00\x00\x18ftypisom", ".mp4"),
+                ("f.bin", b"\x00\x00\x00\x14ftypqt  ", ".mov"),
+                ("g.bin", b"unknown-bytes-0000", None),
+            ]
+            for name, content, expected in cases:
+                p = base / name
+                p.write_bytes(content)
+                self.assertEqual(fb_client.detect_media_extension(p), expected)
+
+    def test_http_keepalive_session_and_mock_fallback(self) -> None:
+        fake_session = mock.MagicMock()
+        fake_session.post.return_value = _make_response(200, {"id": "post_via_session"})
+        with mock.patch("fb_client._get_http_session", return_value=fake_session):
+            post_id = fb_client.schedule_page_post("123", "tok", "hi", 1800000000)
+        self.assertEqual(post_id, "post_via_session")
+        fake_session.post.assert_called_once()
+
+        with mock.patch("fb_client.requests.post", return_value=_make_response(200, {"id": "post_via_patch"})):
+            post_id_patched = fb_client.schedule_page_post("123", "tok", "hi", 1800000000)
+        self.assertEqual(post_id_patched, "post_via_patch")
+
+    def test_parallel_multi_photo_preserves_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            imgs = []
+            for idx in range(3):
+                p = base / f"img_{idx}.jpg"
+                p.write_bytes(b"\xff\xd8\xff\xe0IMG")
+                imgs.append(p.name)
+
+            now = datetime.datetime(2026, 11, 29, 12, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=7)))
+            item = schedule_posts.PlannedRow(
+                row_index=1,
+                row_id="multi_1",
+                raw_row={},
+                scheduled_dt=now + datetime.timedelta(minutes=20),
+                scheduled_unix=1800000000,
+                message="Multi photo order test",
+                images=imgs,
+                post_type="Ảnh local (3)",
+                warnings=[],
+                errors=[],
+                post_kind="photo",
+            )
+
+            def fake_upload(page_id, page_access_token, image_ref, base_dir, api_version="v27.0"):
+                # Deliberately make img_0 slowest and img_2 fastest
+                idx = int(image_ref.split("_")[1].split(".")[0])
+                time.sleep(0.03 * (2 - idx))
+                return f"fbid_{idx}"
+
+            with (
+                mock.patch("schedule_posts.upload_unpublished_photo", side_effect=fake_upload),
+                mock.patch("schedule_posts.schedule_page_post", return_value="final_post_id") as mock_feed,
+            ):
+                res = schedule_posts.execute_planned_item(item, "123", "tok", base)
+
+            self.assertEqual(res, "final_post_id")
+            self.assertEqual(
+                mock_feed.call_args.kwargs["media_fbids"],
+                ["fbid_0", "fbid_1", "fbid_2"],
+            )
+
+    def test_load_sheet_rows_pagination(self) -> None:
+        # Case 1: stops in 1 call when chunk < page_size (or trailing rows blank)
+        calls_single: list[str] = []
+
+        def runner_single(cmd: list[str]) -> str:
+            calls_single.append(cmd[4])
+            return json.dumps(
+                [
+                    sync_google_hub.CANONICAL_HEADERS,
+                    ["20261201_01", "text", "+20m", "", "Row 1", "", "", "", "ready"],
+                ]
+            )
+
+        headers, rows = sync_google_hub._load_sheet_rows("S1", "Content_Calendar", runner_single, page_size=50)
+        self.assertEqual(headers, sync_google_hub.CANONICAL_HEADERS)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(calls_single, ["Content_Calendar!A1:K50"])
+
+        # Case 2: fetches page 2 when page 1 is completely full (len == page_size with non-empty tail)
+        calls_multi: list[str] = []
+
+        def runner_multi(cmd: list[str]) -> str:
+            calls_multi.append(cmd[4])
+            if cmd[4] == "Content_Calendar!A1:K3":
+                return json.dumps(
+                    [
+                        sync_google_hub.CANONICAL_HEADERS,
+                        ["r1", "text", "+20m", "", "M1", "", "", "", "ready"],
+                        ["r2", "text", "+25m", "", "M2", "", "", "", "ready"],
+                    ]
+                )
+            return json.dumps([["r3", "text", "+30m", "", "M3", "", "", "", "ready"]])
+
+        _, rows_multi = sync_google_hub._load_sheet_rows("S1", "Content_Calendar", runner_multi, page_size=3)
+        self.assertEqual(calls_multi, ["Content_Calendar!A1:K3", "Content_Calendar!A4:K6"])
+        self.assertEqual([r[1]["id"] for r in rows_multi], ["r1", "r2", "r3"])
+
+    def test_numeric_post_id_prefix_and_batched_writeback_on_error_190(self) -> None:
+        ops_num = sync_google_hub.build_status_batch_ops(
+            tab_name="Content_Calendar",
+            headers=sync_google_hub.CANONICAL_HEADERS,
+            sheet_row_num=6,
+            status="scheduled",
+            post_id="1556088463240310",
+            error="",
+        )
+        self.assertEqual(ops_num[0]["data"], [["scheduled", "'1556088463240310", ""]])
+
+        ops_str = sync_google_hub.build_status_batch_ops(
+            tab_name="Content_Calendar",
+            headers=sync_google_hub.CANONICAL_HEADERS,
+            sheet_row_num=4,
+            status="scheduled",
+            post_id="143121_999",
+            error="",
+        )
+        self.assertEqual(ops_str[0]["data"], [["scheduled", "143121_999", ""]])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            env_path = base / ".env"
+            fb_client.save_env(
+                {
+                    "META_PAGE_ID": "1431210013415131",
+                    "META_PAGE_ACCESS_TOKEN": "EAATOK_BATCH_1234",
+                    "GOOGLE_DRIVE_FOLDER_ID": "HUB_1",
+                    "GOOGLE_SHEET_ID": "SHEET_1",
+                    "GOOGLE_SHEET_TAB": "Content_Calendar",
+                },
+                env_path=env_path,
+            )
+
+            sheet_rows = [
+                sync_google_hub.CANONICAL_HEADERS,
+                ["p1", "text", "+20m", "", "Post 1", "", "", "", "ready", "", ""],
+                ["p2", "text", "+25m", "", "Post 2", "", "", "", "ready", "", ""],
+                ["p3", "text", "+30m", "", "Post 3", "", "", "", "ready", "", ""],
+            ]
+            batch_calls: list[list[dict]] = []
+
+            def fake_runner(cmd: list[str]) -> str:
+                if cmd[:3] == ["gsheets", "readonly", "read-links"]:
+                    return json.dumps(sheet_rows)
+                if cmd[:3] == ["gsheets", "mutate", "batch"]:
+                    f_idx = cmd.index("-f") + 1
+                    batch_calls.append(json.loads(Path(cmd[f_idx]).read_text(encoding="utf-8")))
+                    return "ok"
+                raise AssertionError(f"Unexpected cmd: {cmd}")
+
+            args = sync_google_hub.build_parser().parse_args(["--env-file", str(env_path), "--delay", "0"])
+            exec_effects = [
+                "1556088463240310",
+                fb_client.MetaAPIError("Expired mid-batch", status_code=400, code=190),
+            ]
+
+            with (
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch(
+                    "sync_google_hub.verify_page_token",
+                    return_value={"id": "1431210013415131", "name": "Auto Bot Test"},
+                ),
+                mock.patch("sync_google_hub.execute_planned_item", side_effect=exec_effects),
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = sync_google_hub.run_sync(args, runner=fake_runner)
+
+            self.assertEqual(rc, 1)
+            # Flushed BOTH row 2 (scheduled) and row 3 (Error 190 failed) in ONE batch call; row 4 skipped
+            self.assertEqual(len(batch_calls), 1)
+            self.assertEqual(len(batch_calls[0]), 2)
+            self.assertEqual(batch_calls[0][0]["range"], "Content_Calendar!I2:K2")
+            self.assertEqual(batch_calls[0][0]["data"], [["scheduled", "'1556088463240310", ""]])
+            self.assertEqual(batch_calls[0][1]["range"], "Content_Calendar!I3:K3")
+            self.assertEqual(batch_calls[0][1]["data"][0][0], "failed")
+            self.assertIn("190", batch_calls[0][1]["data"][0][2])
 
 
 if __name__ == "__main__":

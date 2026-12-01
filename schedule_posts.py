@@ -10,6 +10,7 @@ import os
 import re
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -525,19 +526,37 @@ def execute_planned_item(
         )
 
     if item.post_kind == "photo":
-        media_fbids: list[str] = []
-        for img_idx, image_ref in enumerate(item.images):
-            print(f"   ⬆️ Đang upload ảnh {img_idx + 1}/{len(item.images)}: {image_ref}")
-            fbid = upload_unpublished_photo(
-                page_id=target_pid,
-                page_access_token=page_token,
-                image_ref=image_ref,
-                base_dir=base_dir,
-                api_version=api_version,
-            )
-            media_fbids.append(fbid)
-            if img_idx < len(item.images) - 1:
-                time.sleep(0.5)
+        total_imgs = len(item.images)
+        if total_imgs == 1:
+            print(f"   ⬆️ Đang upload ảnh 1/1: {item.images[0]}")
+            media_fbids = [
+                upload_unpublished_photo(
+                    page_id=target_pid,
+                    page_access_token=page_token,
+                    image_ref=item.images[0],
+                    base_dir=base_dir,
+                    api_version=api_version,
+                )
+            ]
+        else:
+            for img_idx, image_ref in enumerate(item.images, start=1):
+                print(f"   ⬆️ Đang upload song song ảnh {img_idx}/{total_imgs}: {image_ref}")
+            ordered_fbids: list[str] = [""] * total_imgs
+            with ThreadPoolExecutor(max_workers=min(3, total_imgs)) as pool:
+                future_to_idx = {
+                    pool.submit(
+                        upload_unpublished_photo,
+                        page_id=target_pid,
+                        page_access_token=page_token,
+                        image_ref=image_ref,
+                        base_dir=base_dir,
+                        api_version=api_version,
+                    ): idx
+                    for idx, image_ref in enumerate(item.images)
+                }
+                for future in as_completed(future_to_idx):
+                    ordered_fbids[future_to_idx[future]] = future.result()
+            media_fbids = ordered_fbids
 
         return schedule_page_post(
             page_id=target_pid,
@@ -728,8 +747,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--delay",
         type=float,
-        default=1.0,
-        help="Thời gian nghỉ (giây) giữa mỗi bài viết (mặc định: 1.0).",
+        default=0.25,
+        help="Thời gian nghỉ (giây) giữa mỗi bài viết (mặc định: 0.25).",
     )
     parser.add_argument(
         "--continue-on-error",
